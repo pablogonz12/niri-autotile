@@ -1,0 +1,19 @@
+# Copy to ~/.config/niri-autotile/config.toml and change what you need.
+# Every key is optional; these are the defaults. Restart the service after
+# editing: systemctl --user restart niri-autotile
+
+# Logical width (px) from which a monitor counts as wide.
+wide_output_width = 2400
+
+# Columns that fill the screen before the canvas starts scrolling.
+max_columns_wide = 3
+max_columns_narrow = 2
+
+# Workspaces with a window whose app-id starts with one of these are skipped.
+skip_app_ids = ["gamescope", "steam_app_", "mpv", "vlc", "org.videolan.VLC"]
+
+# Columns already within this fraction of the target are not resized.
+tolerance = 0.03
+
+# Seconds to wait so niri finishes placing a new window first.
+debounce = 0.08

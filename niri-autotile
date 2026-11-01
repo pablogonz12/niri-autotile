@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Hyprland-style auto-fill on top of niri's scrolling canvas.
+
+When a tiled window opens, closes, changes workspace or toggles floating,
+the columns of that workspace are resized to fill the monitor:
+1 column = full width, 2 = halves, 3 = thirds (fewer on narrow monitors).
+Past that, the new column opens at the smallest share and the canvas
+scrolls as usual. Manual resizes are kept until the next open/close on
+that workspace. Workspaces holding a game or video player are never touched.
+
+  niri-autotile          run the daemon
+  niri-autotile toggle   pause/resume (bind it to a key)
+
+Optional config: $XDG_CONFIG_HOME/niri-autotile/config.toml (see README).
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import tomllib
+
+DEFAULTS = {
+    # Logical width (px) from which a monitor counts as wide.
+    'wide_output_width': 2400,
+    'max_columns_wide': 3,
+    'max_columns_narrow': 2,
+    # Workspaces containing a window whose app-id starts with one of these
+    # are left alone (games and video players manage their own size).
+    'skip_app_ids': ['gamescope', 'steam_app_', 'mpv', 'vlc', 'org.videolan.VLC'],
+    # Columns already within this fraction of the target are not resized.
+    'tolerance': 0.03,
+    # Seconds to wait so niri finishes placing a new window first.
+    'debounce': 0.08,
+}
+CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'niri-autotile/config.toml'
+PAUSE = Path(os.environ.get('XDG_RUNTIME_DIR') or '/tmp') / 'niri-autotile.off'
+
+
+def load_config(path=CONFIG):
+    config = dict(DEFAULTS)
+    try:
+        with open(path, 'rb') as f:
+            user = tomllib.load(f)
+    except FileNotFoundError:
+        return config
+    unknown = set(user) - set(DEFAULTS)
+    if unknown:
+        raise ValueError('unknown config keys in %s: %s' % (path, ', '.join(sorted(unknown))))
+    config.update(user)
+    return config
+
+
+def plan(windows, output_width, config, new_window=None):
+    """Return [(window_id, share)] resizes for one workspace's windows."""
+    skip = tuple(config['skip_app_ids'])
+    if any((w.get('app_id') or '').startswith(skip) for w in windows):
+        return []
+    wide = output_width >= config['wide_output_width']
+    max_columns = config['max_columns_wide'] if wide else config['max_columns_narrow']
+
+    # One representative window per column (the top one).
+    columns = {}
+    for w in windows:
+        pos = (w.get('layout') or {}).get('pos_in_scrolling_layout')
+        if w.get('is_floating') or not pos:
+            continue
+        column, row = pos
+        if column not in columns or row < columns[column][0]:
+            columns[column] = (row, w)
+    count = len(columns)
+    if count == 0:
+        return []
+    if count <= max_columns:
+        targets = [w for _, w in columns.values()]
+        share = 1 / count
+    elif new_window is not None:
+        # Overflow: only size the new window's column; the canvas scrolls.
+        targets = [w for _, w in columns.values() if w['id'] == new_window]
+        share = 1 / max_columns
+    else:
+        return []
+    resizes = []
+    for w in targets:
+        current = w['layout']['tile_size'][0] / output_width
+        if abs(current - share) > config['tolerance']:
+            resizes.append((w['id'], share))
+    return resizes
+
+
+def query(what):
+    out = subprocess.run(['niri', 'msg', '-j', what], check=True,
+                         capture_output=True, text=True, timeout=5).stdout
+    return json.loads(out)
+
+
+def retile(workspace_id, config, new_window=None):
+    if PAUSE.exists():
+        return
+    windows = [w for w in query('windows') if w['workspace_id'] == workspace_id]
+    workspace = next((ws for ws in query('workspaces') if ws['id'] == workspace_id), None)
+    output = query('outputs').get((workspace or {}).get('output') or '')
+    if not output or not output.get('logical'):
+        return
+    for window_id, share in plan(windows, output['logical']['width'], config, new_window):
+        subprocess.run(['niri', 'msg', 'action', 'set-window-width', '--id', str(window_id),
+                        '%.4f%%' % (share * 100)], capture_output=True, timeout=5)
+
+
+class Scheduler:
+    """Coalesce bursts of events into one retile per workspace."""
+
+    def __init__(self, config):
+        self.config = config
+        self.lock = threading.Lock()
+        self.pending = {}
+
+    def schedule(self, workspace_id, new_window=None):
+        if workspace_id is None:
+            return
+        with self.lock:
+            first = workspace_id not in self.pending
+            if first or new_window is not None:
+                self.pending[workspace_id] = new_window
+        if first:
+            threading.Timer(self.config['debounce'], self.run, (workspace_id,)).start()
+
+    def run(self, workspace_id):
+        with self.lock:
+            new_window = self.pending.pop(workspace_id, None)
+        try:
+            retile(workspace_id, self.config, new_window)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print('niri-autotile: %s' % error, file=sys.stderr, flush=True)
+
+
+def daemon():
+    scheduler = Scheduler(load_config())
+    known = {}  # window id -> (workspace_id, is_floating)
+    stream = subprocess.Popen(['niri', 'msg', '-j', 'event-stream'],
+                              stdout=subprocess.PIPE, text=True)
+    for line in stream.stdout:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if 'WindowsChanged' in event:
+            known = {w['id']: (w['workspace_id'], w['is_floating'])
+                     for w in event['WindowsChanged']['windows']}
+        elif 'WindowOpenedOrChanged' in event:
+            w = event['WindowOpenedOrChanged']['window']
+            state = (w['workspace_id'], w['is_floating'])
+            before = known.get(w['id'])
+            known[w['id']] = state
+            if before is None:
+                scheduler.schedule(w['workspace_id'], new_window=w['id'])
+            elif before != state:
+                scheduler.schedule(before[0])
+                scheduler.schedule(w['workspace_id'], new_window=w['id'])
+        elif 'WindowClosed' in event:
+            before = known.pop(event['WindowClosed']['id'], None)
+            if before is not None:
+                scheduler.schedule(before[0])
+    return stream.wait() or 1
+
+
+def notify(message):
+    try:
+        subprocess.run(['notify-send', '-a', 'niri', '-t', '2000', 'Auto-tiling', message],
+                       capture_output=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        print(message)
+
+
+def toggle():
+    if PAUSE.exists():
+        PAUSE.unlink()
+        notify('On: columns fill the screen')
+    else:
+        PAUSE.touch()
+        notify('Paused: plain niri scrolling')
+    return 0
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['toggle']:
+        sys.exit(toggle())
+    if sys.argv[1:]:
+        sys.exit(__doc__)
+    sys.exit(daemon())

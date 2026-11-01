@@ -1,0 +1,15 @@
+[Unit]
+Description=Hyprland-style auto-fill columns for niri
+BindsTo=niri.service
+PartOf=graphical-session.target
+After=niri.service
+ConditionEnvironment=NIRI_SOCKET
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/niri-autotile
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
