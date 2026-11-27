@@ -1,7 +1,7 @@
 # niri-autotile
 
-> **v4 development preview:** incomplete; scratchpads, automatic tabs, and
-> persistent manual-resize ownership are not implemented. Use v3 for production.
+> **v4 development preview:** incomplete; persistent manual-resize ownership
+> and reconnect reconciliation are not implemented. Use v3 for production.
 
 An optional Hyprland-style auto-fill daemon for [niri](https://github.com/YaLTeR/niri).
 It automatically sizes columns to fill the output while preserving niri's scrolling
@@ -76,10 +76,60 @@ falls back to niri's `FocusWindowPrevious` action. Bind e.g.:
 Alt+Tab { spawn "niri-autotile" "focus-last"; }
 ```
 
-`scratchpad` and `tabs` cannot yet be enabled. The IPC window data in niri 26.4
+The IPC window data in niri 26.4
 does not expose fullscreen/maximized flags; this preview only skips those
 columns if a future IPC happens to provide `is_fullscreen` or `is_maximized`.
 It cannot distinguish manual from daemon resizes reliably yet.
+
+## Scratchpad
+
+Declare a named holding workspace in niri's configuration:
+
+```kdl
+workspace "scratchpad"
+Mod+grave { spawn "niri-autotile" "scratchpad" "toggle" "term"; }
+```
+
+```toml
+scratchpad_workspace = "scratchpad"
+[modules]
+scratchpad = true
+[scratchpads.term]
+app_id = '^foot$'
+command = ['foot']
+width = 0.7
+height = 0.7
+```
+
+Each scratchpad matches an `app_id`, `title`, or both, using Python regex
+searches. `command` is an argument array; width and height are optional shares,
+defaulting to 0.7. The first toggle starts an absent app. A visible match is
+moved to the named workspace; a hidden or elsewhere match is moved to the
+focused workspace, floated, sized, centered, and focused. A missing holding
+workspace instead floats and centers the window in place. `check-config` warns
+when it cannot find that workspace. To recover windows without the daemon,
+use `scratchpad list` and `scratchpad show-all`. Multiple matches are listed
+and recoverable, but toggle refuses to guess which one to hide.
+
+## Planned
+
+Automatic tabs are deferred: grouping requires several focus-sensitive IPC
+actions and is not atomic, so concurrent user actions can rearrange the wrong
+column. `modules.tabs = true` is rejected until this is reliable.
+
+## What this is not
+
+This is not a dwindle/BSP layout engine. It does not implement smart gaps or
+focus-follows-mouse; niri IPC does not provide the necessary compositor controls.
+
+## Related projects
+
+| Project | Approach |
+|---|---|
+| [niri_tilemod](https://github.com/heyoeyo/niri_tweaks#niri_tilemodpy) | Automatically stacks windows into rows, with configurable stacking and single-window maximization. |
+| [niritiling](https://github.com/Swarsel/niritiling) | Maximizes a lone tiled window; offers optional column resizing and output column counts. |
+| [niri-ondemand-tiling](https://github.com/depau/niri-ondemand-tiling) | One-shot equal or proportional column fitting. |
+| [piri](https://github.com/Asthestarsfalll/piri) | Rust extension with plugins including scratchpads, window rules and workspace rules. |
 
 ## Configuration
 

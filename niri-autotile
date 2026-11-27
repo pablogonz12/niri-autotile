@@ -19,7 +19,8 @@ DEFAULTS = {
     "wide_output_width": 2400, "max_columns_wide": 3, "max_columns_narrow": 2,
     "skip_app_ids": ["gamescope", "steam_app_", "mpv", "vlc", "org.videolan.VLC"],
     "tolerance": 0.03, "debounce": 0.004, "rules": [], "outputs": {},
-    "modules": {}, "workspaces": {},
+    "modules": {}, "workspaces": {}, "scratchpads": {},
+    "scratchpad_workspace": "scratchpad", "manual_resize": "keep-until-change",
 }
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "niri-autotile/config.toml"
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
@@ -83,8 +84,34 @@ def validate_config(user):
     for key, enabled in cfg["modules"].items():
         if not isinstance(enabled, bool):
             raise ValueError(f"modules.{key} must be a boolean")
-        if enabled and key in ("scratchpad", "tabs"):
+        if enabled and key == "tabs":
             raise ValueError(f"modules.{key} is not implemented")
+    if cfg["manual_resize"] not in ("keep-until-change", "never-touch"):
+        raise ValueError("manual_resize must be keep-until-change or never-touch")
+    if cfg["manual_resize"] == "never-touch":
+        raise ValueError("manual_resize never-touch is not implemented yet")
+    if not isinstance(cfg["scratchpad_workspace"], str) or not cfg["scratchpad_workspace"]:
+        raise ValueError("scratchpad_workspace must be a nonempty string")
+    if not isinstance(cfg["scratchpads"], dict):
+        raise ValueError("scratchpads must be a table")
+    for name, pad in cfg["scratchpads"].items():
+        keys(pad, ("app_id", "title", "command", "width", "height"), f"scratchpads.{name}")
+        if not any(k in pad for k in ("app_id", "title")):
+            raise ValueError(f"scratchpads.{name} requires app_id or title")
+        for k in ("app_id", "title"):
+            if k in pad:
+                if not isinstance(pad[k], str) or not pad[k]:
+                    raise ValueError(f"scratchpads.{name}.{k} must be a nonempty regex")
+                try:
+                    re.compile(pad[k])
+                except re.error as error:
+                    raise ValueError(f"scratchpads.{name}.{k}: {error}") from error
+        command = pad.get("command")
+        if not isinstance(command, list) or not command or any(not isinstance(x, str) or not x for x in command):
+            raise ValueError(f"scratchpads.{name}.command must be a nonempty array of strings")
+        for k in ("width", "height"):
+            if k in pad:
+                number(pad[k], f"scratchpads.{name}.{k}", 0, 1, exclusive=True)
     if not isinstance(cfg["workspaces"], dict):
         raise ValueError("workspaces must be a table")
     for name, workspace in cfg["workspaces"].items():
@@ -383,6 +410,69 @@ def focus_or_spawn(niri, pattern, command):
         subprocess.Popen(command, start_new_session=True, close_fds=True)
 
 
+def scratch_action(niri, name, data):
+    niri.request({'Action': {name: data}})
+
+
+def scratch_show(niri, window, pad, workspace_id):
+    wid = window['id']
+    if window.get('workspace_id') != workspace_id:
+        scratch_action(niri, 'MoveWindowToWorkspace',
+                       {'window_id': wid, 'reference': {'Id': workspace_id}, 'focus': False})
+    scratch_action(niri, 'MoveWindowToFloating', {'id': wid})
+    for dimension, default in (('width', 0.7), ('height', 0.7)):
+        scratch_action(niri, 'SetWindow' + dimension.capitalize(),
+                       {'id': wid, 'change': {'SetProportion': pad.get(dimension, default) * 100}})
+    scratch_action(niri, 'CenterWindow', {'id': wid})
+    scratch_action(niri, 'FocusWindow', {'id': wid})
+
+
+def scratchpad(niri, config, operation, name=None):
+    pads = config['scratchpads']
+    windows = niri.query('Windows')
+    workspaces = niri.query('Workspaces')
+    holding = next((w for w in workspaces if w.get('name') == config['scratchpad_workspace']), None)
+    if operation == 'list':
+        for pad_name, pad in pads.items():
+            found = [w for w in windows if matches(pad, w)]
+            if not found:
+                print(f'{pad_name}: absent')
+            for w in found:
+                print(f"{pad_name}: id={w['id']} workspace={w.get('workspace_id')} "
+                      f"{'hidden' if holding and w.get('workspace_id') == holding['id'] else 'visible'}")
+        return
+    current = next((w for w in workspaces if w.get('is_focused')), None)
+    if not current:
+        raise ValueError('no focused workspace')
+    if operation == 'show-all':
+        seen = set()
+        for pad in pads.values():
+            for w in windows:
+                if w['id'] not in seen and matches(pad, w):
+                    scratch_show(niri, w, pad, current['id'])
+                    seen.add(w['id'])
+        return
+    if name not in pads:
+        raise ValueError(f'unknown scratchpad: {name}')
+    pad = pads[name]
+    found = [w for w in windows if matches(pad, w)]
+    if not found:
+        subprocess.Popen(pad['command'], start_new_session=True, close_fds=True)
+        print(f'{name}: started')
+    elif len(found) > 1:
+        raise ValueError(f'{name}: multiple matches; use scratchpad list or show-all')
+    elif holding is None:
+        print(f"workspace {config['scratchpad_workspace']!r} missing; floating and centering in place")
+        scratch_show(niri, found[0], pad, found[0]['workspace_id'])
+    elif found[0].get('workspace_id') == holding['id'] or found[0].get('workspace_id') != current['id']:
+        if current['id'] == holding['id']:
+            raise ValueError('leave the holding workspace before showing a scratchpad')
+        scratch_show(niri, found[0], pad, current['id'])
+    else:
+        scratch_action(niri, 'MoveWindowToWorkspace', {'window_id': found[0]['id'],
+                       'reference': {'Id': holding['id']}, 'focus': False})
+
+
 def main():
     parser = argparse.ArgumentParser(description="Auto-fill niri columns")
     parser.add_argument('--version', action='version', version=VERSION)
@@ -404,11 +494,24 @@ def main():
                            description='Focus an app matching the regex or run the command after --.')
     child.add_argument('app_id_regex')
     child.add_argument('spawn_command', nargs=argparse.REMAINDER)
+    child = sub.add_parser('scratchpad', help='manage scratchpad windows')
+    scratch_sub = child.add_subparsers(dest='scratch_command', required=True)
+    scratch_sub.add_parser('list', help='list matching windows')
+    scratch_sub.add_parser('show-all', help='recover every matching window')
+    scratch_toggle = scratch_sub.add_parser('toggle', help='show, hide, or spawn a scratchpad')
+    scratch_toggle.add_argument('name')
     args = parser.parse_args()
     try:
         if args.command == 'check-config':
-            load_config()
+            config = load_config()
             print('Configuration OK')
+            if config['modules'].get('scratchpad'):
+                try:
+                    workspaces = Niri().query('Workspaces')
+                    if not any(w.get('name') == config['scratchpad_workspace'] for w in workspaces):
+                        print(f"Warning: scratchpad workspace {config['scratchpad_workspace']!r} not found", file=sys.stderr)
+                except (OSError, ValueError, KeyError) as error:
+                    print(f'Warning: unable to check scratchpad workspace: {error}', file=sys.stderr)
         elif args.command in ('toggle', 'pause', 'resume'):
             path = workspace_pause(focused(Niri())) if args.command == 'toggle' and args.workspace else PAUSE
             paused = args.command == 'pause' or (args.command == 'toggle' and not path.exists())
@@ -447,6 +550,11 @@ def main():
                 if command and command[0] == '--':
                     command = command[1:]
                 focus_or_spawn(niri, args.app_id_regex, command)
+        elif args.command == 'scratchpad':
+            config = load_config()
+            if not config['modules'].get('scratchpad'):
+                raise ValueError('scratchpad module is disabled; set modules.scratchpad = true')
+            scratchpad(Niri(), config, args.scratch_command, getattr(args, 'name', None))
         else:
             return daemon(args.verbose, args.dry_run)
         return 0

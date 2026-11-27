@@ -23,7 +23,7 @@ class PlanTest(unittest.TestCase):
     def test_module_validation(self):
         self.assertFalse(autotile.validate_config({})['modules'].get('focus', False))
         with self.assertRaisesRegex(ValueError, 'not implemented'):
-            autotile.validate_config({'modules': {'scratchpad': True}})
+            autotile.validate_config({'modules': {'tabs': True}})
         with self.assertRaises(ValueError):
             autotile.validate_config({'workspaces': {'3': {'layout': 'master'}}})
 

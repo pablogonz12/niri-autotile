@@ -9,12 +9,19 @@ tolerance = 0.03
 # Event coalescing delay, in seconds.
 debounce = 0.004
 
-# Wave 1 development preview: only autofill and focus are implemented.
+# Wave 1 development preview: automatic tabs are not implemented.
 # [modules]
 # autofill = true
 # focus = false
 # scratchpad = false
 # tabs = false
+
+# scratchpad_workspace = "scratchpad" # put this key before any table
+# [scratchpads.term]
+# app_id = '^foot$' # and/or title regex
+# command = ["foot"]
+# width = 0.7
+# height = 0.7
 
 # [workspaces."work"]
 # layout = "none" # or "autofill"; name takes precedence over index
