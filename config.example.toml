@@ -12,6 +12,8 @@ debounce = 0.004
 # closes on that workspace. "never-touch": a column you resize yourself is left
 # alone until it closes; the other columns share the rest.
 manual_resize = "keep-until-change"
+# After autofill changes widths, scroll the view back so whole columns fill the screen.
+align_view = true
 
 # Modules. Automatic tabs are planned, not implemented yet.
 # [modules]

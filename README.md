@@ -54,9 +54,15 @@ columns before scrolling. It respects how niri works:
 - **Stacked windows count as one column. Floating windows are ignored.**
 - **Games and video players are left alone.** A workspace with `gamescope`,
   `steam_app_*`, mpv or VLC is never touched.
-- **No focus or scroll jumps.** Windows are resized by id. All resizes go out
-  within a few milliseconds, so they animate together with the window-open
-  animation.
+- **The view stays put on whole columns.** niri scrolls to show a new window
+  at its default width. Once autofill shrinks it, the strip could hang off one
+  edge with empty space at the other. niri-autotile then scrolls back so whole
+  columns fill the screen: with niri's `center-visible-columns` when every
+  column is already visible, otherwise by briefly focusing the column at the
+  edge and refocusing your window. Turn it off with `align_view = false`.
+- **Stacking works too.** `consume-window-into-column` (Mod+Comma) and
+  `expel-window-from-column` (Mod+Period) refill the screen like closing and
+  opening a window.
 
 Bind pause/resume and a manual retile:
 
@@ -184,6 +190,7 @@ or wrong types are errors, so a typo never silently does nothing.
 | `tolerance` | `0.03` | Columns within 3% of the target aren't resized |
 | `debounce` | `0.004` | Seconds to coalesce a burst of events |
 | `manual_resize` | `keep-until-change` | or `never-touch` (see Autofill) |
+| `align_view` | `true` | Scroll back to whole columns after autofill changes widths |
 | `modules` | autofill on | `autofill`, `scratchpad`, `focus` |
 | `scratchpad_workspace` | `"scratchpad"` | Holding workspace for hidden scratchpads (put it before any table) |
 | `[scratchpads.NAME]` | none | `app_id`/`title`, `command`, `width`, `height` |

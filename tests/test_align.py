@@ -27,27 +27,45 @@ class ViewFixTest(unittest.TestCase):
         # The reported bug: the view scrolled right for the new half-width column,
         # then all three became thirds; column 1 hangs off the left edge.
         windows = [tile(1, 1, -410), tile(2, 2, 439), tile(3, 3, 1288, focused=True)]
-        self.assertEqual(autotile.view_fix(windows, W, 3), 'first')
+        self.assertEqual(autotile.view_fix(windows, W, 3), ('focus', 1))
 
     def test_column_entirely_off_left(self):
-        windows = [tile(1, 1, None), tile(2, 2, 859), tile(3, 3, 1708)]
-        self.assertEqual(autotile.view_fix(windows, W, 3), 'first')
+        windows = [tile(1, 1, None), tile(2, 2, 439), tile(3, 3, 1288)]
+        self.assertEqual(autotile.view_fix(windows, W, 3), ('focus', 1))
 
     def test_column_off_right(self):
         windows = [tile(1, 1, 430), tile(2, 2, 1279), tile(3, 3, None)]
-        self.assertEqual(autotile.view_fix(windows, W, 3), 'last')
+        self.assertEqual(autotile.view_fix(windows, W, 3), ('focus', 3))
 
     def test_visible_but_off_centre_is_centred(self):
         windows = [tile(1, 1, 30, 1255), tile(2, 2, 1295, 1255)]
-        self.assertEqual(autotile.view_fix(windows, W, 3), 'center')
+        self.assertEqual(autotile.view_fix(windows, W, 3), ('center',))
 
     def test_stacked_column_counts_once(self):
         windows = [tile(1, 1, -410), tile(4, 1, -410, row=2), tile(2, 2, 439), tile(3, 3, 1288)]
-        self.assertEqual(autotile.view_fix(windows, W, 3), 'first')
+        self.assertEqual(autotile.view_fix(windows, W, 3), ('focus', 1))
 
     def test_overflow_scrolling_is_left_alone(self):
         windows = [tile(i, i, x) for i, x in ((1, -839), (2, 10), (3, 859), (4, 1708))]
         self.assertIsNone(autotile.view_fix(windows, W, 3))
+
+    def test_fourth_terminal_scrolls_one_whole_column(self):
+        # The 4th column opened at half width (view scrolled for it), then shrank to a
+        # third with its left edge fixed: empty space at the right, column 2 cut off.
+        windows = [tile(1, 1, -1262), tile(2, 2, -413), tile(3, 3, 436), tile(4, 4, 1285, focused=True)]
+        self.assertEqual(autotile.view_fix(windows, W, 3), ('focus', 2))
+
+    def test_overflow_blank_left_scrolls_other_way(self):
+        windows = [tile(1, 1, 420, focused=True), tile(2, 2, 1269), tile(3, 3, 2118), tile(4, 4, 2967)]
+        self.assertEqual(autotile.view_fix(windows, W, 3), ('focus', 3))
+
+    def test_aligned_overflow_needs_nothing(self):
+        windows = [tile(1, 1, -839), tile(2, 2, 10), tile(3, 3, 859), tile(4, 4, 1708, focused=True)]
+        self.assertIsNone(autotile.view_fix(windows, W, 3))
+
+    def test_overflow_left_alone_when_not_asked(self):
+        windows = [tile(1, 1, -1262), tile(2, 2, -413), tile(3, 3, 436), tile(4, 4, 1285, focused=True)]
+        self.assertIsNone(autotile.view_fix(windows, W, 3, overflow=False))
 
     def test_layout_not_filling_screen_is_left_alone(self):
         windows = [tile(1, 1, 300, 800), tile(2, 2, 1110, 800)]
@@ -83,7 +101,7 @@ class AlignViewTest(unittest.TestCase):
     def test_scrolls_back_and_keeps_focus(self):
         niri = FakeNiri([tile(1, 1, -410), tile(2, 2, 439), tile(3, 3, 1288, focused=True)])
         self.assertEqual(autotile.align_view(niri, 1, self.config, {}), 'moved')
-        self.assertEqual(niri.actions, [{'FocusColumnFirst': {}}, {'FocusWindow': {'id': 3}}])
+        self.assertEqual(niri.actions, [{'FocusColumn': {'index': 1}}, {'FocusWindow': {'id': 3}}])
 
     def test_centres_without_touching_focus(self):
         niri = FakeNiri([tile(1, 1, 30, 1255, focused=True), tile(2, 2, 1295, 1255)])

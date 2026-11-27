@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+- Fixed: opening the third or fourth window could leave the strip hanging off
+  one edge with empty space at the other, because niri keeps its scroll
+  position when the new column shrinks. The view now snaps back to whole
+  columns (`align_view`, on by default).
+- Expelling a window into its own column (Mod+Period) sizes it like a new one,
+  including when the screen is already full.
+
 ## v4
 - Modules (`[modules]`): autofill (on), focus and scratchpad (opt-in).
 - One layout owner per workspace (`[workspaces."name"] layout = "autofill" | "none"`).
