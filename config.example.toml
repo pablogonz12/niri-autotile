@@ -8,8 +8,12 @@ skip_app_ids = ["gamescope", "steam_app_", "mpv", "vlc", "org.videolan.VLC"]
 tolerance = 0.03
 # Event coalescing delay, in seconds.
 debounce = 0.004
+# "keep-until-change": your manual resizes last until the next window opens or
+# closes on that workspace. "never-touch": a column you resize yourself is left
+# alone until it closes; the other columns share the rest.
+manual_resize = "keep-until-change"
 
-# Wave 1 development preview: automatic tabs are not implemented.
+# Modules. Automatic tabs are planned, not implemented yet.
 # [modules]
 # autofill = true
 # focus = false

@@ -1,10 +1,18 @@
 # Changelog
 
-## v4 development preview (incomplete)
-Workspace layout ownership, opt-in focus and scratchpad commands, retile --all
-and clearer connection errors. Adds heuristic manual-resize ownership and
-request-socket reconnect reconciliation. Tabs are not yet implemented; this
-preview is not recommended for deployment.
+## v4
+- Modules (`[modules]`): autofill (on), focus and scratchpad (opt-in).
+- One layout owner per workspace (`[workspaces."name"] layout = "autofill" | "none"`).
+- `focus-last` (Alt+Tab between the two most recent windows) and
+  `focus-or-spawn` (focus an app if it's open, else launch it).
+- Scratchpads: summon/hide floating windows on a holding workspace; stateless,
+  so a daemon restart never strands a window (`scratchpad list`, `show-all`).
+- `manual_resize = "never-touch"`: a column you resize yourself is left alone
+  until it closes; the remaining columns share what's left.
+- Rebuilds its state from a fresh snapshot after an IPC reconnect.
+- `retile --all`, readable connection errors, `--help` for every command.
+- Auto-tabs are deferred: grouping needs several focus-dependent actions that
+  niri can't apply atomically.
 
 ## v3
 Generic regex rules, output overrides, persistent IPC reconnect, config reload,
