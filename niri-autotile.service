@@ -8,6 +8,7 @@ ConditionEnvironment=NIRI_SOCKET
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/niri-autotile
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 

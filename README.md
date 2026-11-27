@@ -1,110 +1,121 @@
 # niri-autotile
 
-Hyprland-style auto-fill for [niri](https://github.com/niri-wm/niri), without
-giving up niri's infinite scrolling canvas.
+An optional Hyprland-style auto-fill daemon for [niri](https://github.com/YaLTeR/niri).
+It automatically sizes columns to fill the output while preserving niri's scrolling
+canvas, stacking and floating windows. It uses Python 3.11+ and no dependencies.
 
-niri never resizes your columns by itself: open a second window and you get
-two half-width columns plus empty space, or a column that scrolls off screen.
-`niri-autotile` watches niri's event stream and, whenever a tiled window opens,
-closes, moves to another workspace or toggles floating, resizes that
-workspace's columns so they fill the monitor:
+| Situation | Before | After |
+|---|---|---|
+| One column | Previous width | Full output |
+| Two columns | Individually sized | Half each |
+| Three columns on wide output | Individually sized | Third each |
+| More than the limit | Canvas scrolls | New column gets the minimum share |
 
-| Columns on the workspace | Result (wide monitor) |
-|---|---|
-| 1 | full width |
-| 2 | halves |
-| 3 | thirds |
-| 4 or more | the new column opens at a third, the canvas scrolls like normal niri |
-
-Narrow monitors (under 2400 logical px by default, e.g. a laptop at 1.4×
-scale) fill with up to 2 columns before scrolling.
-
-- **Manual resizes are kept** until the next window opens or closes on that
-  workspace. It never reacts to your own resizing.
-- **Games and video players are left alone**: a workspace containing
-  `gamescope`, `steam_app_*`, `mpv` or VLC is never touched.
-- **Stacked windows** (several windows in one column) count as one column.
-- **Floating windows** are ignored.
-- **No focus or scrolling changes**: windows are resized by id through niri IPC.
-- **Pause/resume** with a key binding.
-
-It's a single Python file with no dependencies beyond Python 3.11+ (for
-`tomllib`) and niri. No compositor patches.
+<!-- Demo placeholder: add a recording at docs/demo.gif -->
+Demo GIF: `docs/demo.gif` (not yet recorded).
 
 ## Install
 
 ```sh
-git clone https://github.com/pgm1207/niri-autotile
+git clone https://github.com/pablogonz12/niri-autotile.git
 cd niri-autotile
-install -Dm755 niri-autotile ~/.local/bin/niri-autotile
-install -Dm644 niri-autotile.service ~/.config/systemd/user/niri-autotile.service
+make install
 systemctl --user daemon-reload
 systemctl --user enable --now niri-autotile.service
 ```
 
-The service starts with your niri session (`graphical-session.target`, like
-niri's own systemd integration) and restarts if it crashes.
+The default prefix is `~/.local`; `make install PREFIX=/other/path` selects
+another binary prefix. The unit uses `%h/.local/bin/niri-autotile`; adjust its
+ExecStart for a different prefix. `make uninstall` removes installed files.
+The included PKGBUILD can be built locally with `makepkg -si`.
 
-Add a pause/resume binding to your niri config:
+Example niri keybinds:
 
 ```kdl
-binds {
-    Mod+Alt+A repeat=false hotkey-overlay-title="Auto-tiling: pause / resume" { spawn "~/.local/bin/niri-autotile" "toggle"; }
-}
+Mod+Alt+A { spawn "niri-autotile" "toggle"; }
+Mod+Alt+R { spawn "niri-autotile" "retile"; }
 ```
 
-Pausing creates `$XDG_RUNTIME_DIR/niri-autotile.off`, so it resets on logout.
+## Commands
 
-## Configure
+Run without arguments as a daemon. `--verbose` logs resizes, `--dry-run`
+prints them without changing widths. `toggle`, `pause`, and `resume` control
+the global pause; `toggle --workspace` toggles only the focused workspace.
+Pause flags live in `$XDG_RUNTIME_DIR` and do not persist across logins.
+`status` shows service and pause state. `retile` immediately applies a plan to
+the focused workspace, even when paused; `plan` prints that same plan without
+changing anything. `check-config` validates configuration; `--version` prints
+the version. `systemctl --user reload niri-autotile` reloads configuration;
+invalid reloads leave the old configuration active.
 
-Optional. Copy [`config.example.toml`](config.example.toml) to
-`~/.config/niri-autotile/config.toml`, change what you need, then
-`systemctl --user restart niri-autotile`. Unknown keys are rejected so typos
-don't silently do nothing.
+## Configuration
+
+Copy `config.example.toml` to `$XDG_CONFIG_HOME/niri-autotile/config.toml`
+(default `~/.config/niri-autotile/config.toml`). All keys are optional:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `wide_output_width` | `2400` | Logical width from which a monitor counts as wide |
-| `max_columns_wide` | `3` | Columns that fill a wide monitor before scrolling |
-| `max_columns_narrow` | `2` | Same for narrow monitors |
-| `skip_app_ids` | games, mpv, VLC | App-id prefixes whose workspace is never touched |
-| `tolerance` | `0.03` | Columns within 3% of the target are not resized |
-| `debounce` | `0.08` | Seconds to let niri place a new window first |
+| `wide_output_width` | 2400 | Logical pixel threshold for wide outputs |
+| `max_columns_wide` | 3 | Maximum columns to fill on wide outputs |
+| `max_columns_narrow` | 2 | Maximum columns to fill on narrow outputs |
+| `skip_app_ids` | gamescope, steam_app_, mpv, vlc, org.videolan.VLC | App ID prefixes that skip the entire workspace, including floating windows |
+| `tolerance` | 0.03 | Fractional difference below which no resize is sent |
+| `debounce` | 0.004 | Event coalescing delay in seconds |
+| `outputs` | empty | Per-output tables; `max_columns` overrides the auto limit |
+| `rules` | empty | Ordered array of rule tables |
 
-## Requirements
+Positive integer limits are required; tolerance is between 0 and 1 and debounce
+is nonnegative. Unknown keys and invalid types are errors.
 
-- niri with `niri msg action set-window-width --id` and window layout info in
-  IPC (`layout.pos_in_scrolling_layout`). Tested with niri 26.04 and niri-git
-  26.04.r224.
-- Python 3.11 or newer.
+`[[rules]]` requires `app_id`, a Python regex searched anywhere in the app ID,
+and at least one action. Optional `title` is another searched Python regex. The
+first matching rule specifying each action wins:
+
+* `skip = true`: leave the entire workspace untouched.
+* `alone_width = 0.6667`: share when this is the only column; optional
+  `min_output_width = 3000` applies only to this action.
+* `width = 0.28`: fixed share while sharing; other columns split the remainder.
+
+Shares must be greater than zero and at most one. If fixed widths consume all
+available space, or every column has a fixed width, equal shares are used
+instead. Rules size each column by its top window; skip checks all windows.
+For example, a readable lone terminal and Steam chat side panel:
+
+```toml
+[outputs."DP-1"]
+max_columns = 4
+
+[[rules]]
+app_id = '^(foot|kitty)$'
+alone_width = 0.6667
+min_output_width = 3000
+
+[[rules]]
+app_id = '^steam$'
+title = '(?i)^(?!.*(?:^steam$|settings|propert|offer|install|screenshot|activation|guard|update|backup|controller|big picture|sign in|login|error|warning|download|add a game|news)).+'
+width = 0.28
+```
 
 ## How it works
 
-1. `niri msg -j event-stream` delivers window open/close/change events.
-2. Events are debounced per workspace (80 ms) so niri can finish placing the
-   window.
-3. For that workspace it reads windows, workspaces and outputs over IPC,
-   picks one window per column and computes the target share (1/n, or
-   1/max for an overflowing new column).
-4. Columns more than 3% away from the target get
-   `niri msg action set-window-width --id <id> <share>%`.
+A persistent niri IPC request socket and an event stream track window changes.
+Events are coalesced for 4 ms by default; pending layouts are retried briefly.
+For each workspace, top windows represent their columns; widths within tolerance
+are left alone. New columns beyond the limit receive `1 / max_columns`, leaving
+the existing scrolling layout intact. Manual resizing remains until a later
+relevant event. Games and video workspaces are skipped by default.
 
-The decision logic is a pure function (`plan()`) covered by unit tests:
+## FAQ and troubleshooting
 
-```sh
-python3 -m unittest discover -s tests
-```
+* **Nothing happens?** Check `systemctl --user status niri-autotile` and
+  `journalctl --user -u niri-autotile`; ensure `NIRI_SOCKET` is in the systemd
+  user environment and the service is running in a niri session.
+* **Wrong widths?** Run `niri-autotile check-config` and `niri-autotile plan`;
+  inspect app IDs, titles and logical output names with `niri msg`.
+* **Want plain scrolling temporarily?** Use `toggle` or `toggle --workspace`.
+* **Limitations:** widths are approximations affected by niri gaps and borders;
+  rules match top windows only except skip; output changes alone do not trigger
+  a retile. Overflow closes do not rebalance until within the limit. Workspace
+  pause flags are session-local and may outlive a deleted workspace ID.
 
-## Limitations
-
-- Changes happen on open/close, not continuously. That's deliberate, so it
-  never fights a manual resize.
-- niri's `default-column-width` window rules apply when a window opens, then
-  get adjusted by the fill rules. Pause it (or add the app to
-  `skip_app_ids`) if you want an app's rule to win.
-- No dwindle/master split layouts: niri has columns, so this is
-  "fill the screen, then scroll".
-
-## License
-
-MIT
+MIT license.

@@ -1,191 +1,364 @@
 #!/usr/bin/env python3
-"""Hyprland-style auto-fill on top of niri's scrolling canvas.
-
-When a tiled window opens, closes, changes workspace or toggles floating,
-the columns of that workspace are resized to fill the monitor:
-1 column = full width, 2 = halves, 3 = thirds (fewer on narrow monitors).
-Past that, the new column opens at the smallest share and the canvas
-scrolls as usual. Manual resizes are kept until the next open/close on
-that workspace. Workspaces holding a game or video player are never touched.
-
-  niri-autotile          run the daemon
-  niri-autotile toggle   pause/resume (bind it to a key)
-
-Optional config: $XDG_CONFIG_HOME/niri-autotile/config.toml (see README).
-"""
-import json
+"""Hyprland-style auto-fill on top of niri's scrolling canvas."""
+import argparse
+import json as _json
+import re
 import os
 from pathlib import Path
+import queue
+import signal
+import socket
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 
+VERSION = "3.0.0"
 DEFAULTS = {
-    # Logical width (px) from which a monitor counts as wide.
-    'wide_output_width': 2400,
-    'max_columns_wide': 3,
-    'max_columns_narrow': 2,
-    # Workspaces containing a window whose app-id starts with one of these
-    # are left alone (games and video players manage their own size).
-    'skip_app_ids': ['gamescope', 'steam_app_', 'mpv', 'vlc', 'org.videolan.VLC'],
-    # Columns already within this fraction of the target are not resized.
-    'tolerance': 0.03,
-    # Seconds to wait so niri finishes placing a new window first.
-    'debounce': 0.08,
+    "wide_output_width": 2400, "max_columns_wide": 3, "max_columns_narrow": 2,
+    "skip_app_ids": ["gamescope", "steam_app_", "mpv", "vlc", "org.videolan.VLC"],
+    "tolerance": 0.03, "debounce": 0.004, "rules": [], "outputs": {},
 }
-CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'niri-autotile/config.toml'
-PAUSE = Path(os.environ.get('XDG_RUNTIME_DIR') or '/tmp') / 'niri-autotile.off'
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "niri-autotile/config.toml"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+PAUSE = RUNTIME / "niri-autotile.off"
+
+
+def validate_config(user):
+    def keys(obj, allowed, name):
+        if not isinstance(obj, dict):
+            raise ValueError(f"{name} must be a table")
+        unknown = set(obj) - set(allowed)
+        if unknown:
+            raise ValueError(f"unknown {name} keys: {', '.join(sorted(unknown))}")
+
+    def number(value, name, minimum=0, maximum=None, integer=False, exclusive=False):
+        if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
+            raise ValueError(f"{name} must be a {'integer' if integer else 'number'}")
+        if not __import__('math').isfinite(value) or (value <= minimum if exclusive else value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(f"{name} out of range")
+
+    keys(user, DEFAULTS, "config")
+    cfg = dict(DEFAULTS)
+    cfg.update(user)
+    for key in ("wide_output_width", "max_columns_wide", "max_columns_narrow"):
+        number(cfg[key], key, 0, integer=True, exclusive=True)
+    for key in ("tolerance", "debounce"):
+        number(cfg[key], key, 0, 1 if key == "tolerance" else None)
+    if not isinstance(cfg["skip_app_ids"], list) or any(not isinstance(x, str) for x in cfg["skip_app_ids"]):
+        raise ValueError("skip_app_ids must be an array of strings")
+    if not isinstance(cfg["rules"], list):
+        raise ValueError("rules must be an array of tables")
+    for i, rule in enumerate(cfg["rules"]):
+        name = f"rules[{i}]"
+        keys(rule, ("app_id", "title", "skip", "alone_width", "min_output_width", "width"), name)
+        if "app_id" not in rule or not any(k in rule for k in ("skip", "alone_width", "width")):
+            raise ValueError(f"{name} requires app_id and an action")
+        for k in ("app_id", "title"):
+            if k in rule:
+                if not isinstance(rule[k], str):
+                    raise ValueError(f"{name}.{k} must be a string")
+                try:
+                    re.compile(rule[k])
+                except re.error as e:
+                    raise ValueError(f"{name}.{k}: {e}") from e
+        if "skip" in rule and not isinstance(rule["skip"], bool):
+            raise ValueError(f"{name}.skip must be a boolean")
+        for k in ("alone_width", "width"):
+            if k in rule:
+                number(rule[k], f"{name}.{k}", 0, 1, exclusive=True)
+        if "min_output_width" in rule:
+            number(rule["min_output_width"], f"{name}.min_output_width", 0, integer=True, exclusive=True)
+            if "alone_width" not in rule:
+                raise ValueError(f"{name}.min_output_width requires alone_width")
+    if not isinstance(cfg["outputs"], dict):
+        raise ValueError("outputs must be a table")
+    for name, output in cfg["outputs"].items():
+        keys(output, ("max_columns",), f"outputs.{name}")
+        if "max_columns" in output:
+            number(output["max_columns"], f"outputs.{name}.max_columns", 0, integer=True, exclusive=True)
+    return cfg
 
 
 def load_config(path=CONFIG):
-    config = dict(DEFAULTS)
     try:
-        with open(path, 'rb') as f:
-            user = tomllib.load(f)
+        with open(path, "rb") as f:
+            return validate_config(tomllib.load(f))
     except FileNotFoundError:
-        return config
-    unknown = set(user) - set(DEFAULTS)
-    if unknown:
-        raise ValueError('unknown config keys in %s: %s' % (path, ', '.join(sorted(unknown))))
-    config.update(user)
-    return config
+        return validate_config({})
+    except (tomllib.TOMLDecodeError, ValueError) as e:
+        raise ValueError(f"{path}: {e}") from e
 
 
-def plan(windows, output_width, config, new_window=None):
-    """Return [(window_id, share)] resizes for one workspace's windows."""
-    skip = tuple(config['skip_app_ids'])
-    if any((w.get('app_id') or '').startswith(skip) for w in windows):
+def matches(rule, window):
+    return all(re.search(rule[key], window.get(key) or "") for key in ("app_id", "title") if key in rule)
+
+
+def action(window, config, key, output_width=0):
+    return next((r[key] for r in config["rules"] if key in r and matches(r, window)
+                 and (key != "alone_width" or output_width >= r.get("min_output_width", 0))), None)
+
+
+def plan(windows, output_width, config, new_window=None, output_name=None):
+    """Return (window id, proportion) pairs for a single workspace."""
+    if any((w.get("app_id") or "").startswith(tuple(config["skip_app_ids"]))
+           or action(w, config, "skip") for w in windows):
         return []
-    wide = output_width >= config['wide_output_width']
-    max_columns = config['max_columns_wide'] if wide else config['max_columns_narrow']
-
-    # One representative window per column (the top one).
+    wide = output_width >= config["wide_output_width"]
+    max_columns = config["outputs"].get(output_name, {}).get(
+        "max_columns", config["max_columns_wide"] if wide else config["max_columns_narrow"])
     columns = {}
     for w in windows:
-        pos = (w.get('layout') or {}).get('pos_in_scrolling_layout')
-        if w.get('is_floating') or not pos:
+        pos = (w.get("layout") or {}).get("pos_in_scrolling_layout")
+        if w.get("is_floating") or not pos:
             continue
-        column, row = pos
-        if column not in columns or row < columns[column][0]:
-            columns[column] = (row, w)
+        col, row = pos
+        if col not in columns or row < columns[col][0]:
+            columns[col] = (row, w)
     count = len(columns)
-    if count == 0:
+    if not count:
         return []
+    targets = [w for _, w in columns.values()]
+    shares = {}
     if count <= max_columns:
-        targets = [w for _, w in columns.values()]
         share = 1 / count
+        if count == 1:
+            share = action(targets[0], config, "alone_width", output_width) or share
+        else:
+            fixed = {w["id"]: action(w, config, "width") for w in targets}
+            fixed = {k: v for k, v in fixed.items() if v is not None}
+            remaining = count - len(fixed)
+            # Impossible combinations are ignored, rather than creating zero or negative widths.
+            if remaining and sum(fixed.values()) < 1:
+                shares = {w["id"]: fixed.get(w["id"], (1 - sum(fixed.values())) / remaining) for w in targets}
     elif new_window is not None:
-        # Overflow: only size the new window's column; the canvas scrolls.
-        targets = [w for _, w in columns.values() if w['id'] == new_window]
+        targets = [w for w in targets if w["id"] == new_window]
         share = 1 / max_columns
     else:
         return []
-    resizes = []
-    for w in targets:
-        current = w['layout']['tile_size'][0] / output_width
-        if abs(current - share) > config['tolerance']:
-            resizes.append((w['id'], share))
-    return resizes
+    return [(w["id"], shares.get(w["id"], share)) for w in targets
+            if abs(w["layout"]["tile_size"][0] / output_width - shares.get(w["id"], share)) > config["tolerance"]]
 
 
-def query(what):
-    out = subprocess.run(['niri', 'msg', '-j', what], check=True,
-                         capture_output=True, text=True, timeout=5).stdout
-    return json.loads(out)
+class Niri:
+    """One persistent request connection to niri's IPC socket."""
+
+    def __init__(self):
+        self.path = os.environ['NIRI_SOCKET']
+        self.sock = self.file = None
+        self.connect()
+
+    def connect(self):
+        if self.file:
+            self.file.close()
+        if self.sock:
+            self.sock.close()
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(self.path)
+        self.file = self.sock.makefile('rw', buffering=1)
+
+    def request(self, req):
+        for attempt in range(2):
+            try:
+                self.file.write(_json.dumps(req) + '\n')
+                self.file.flush()
+                line = self.file.readline()
+                if not line:
+                    raise OSError("niri disconnected")
+                reply = _json.loads(line)
+                break
+            except OSError:
+                if attempt:
+                    raise
+                self.connect()
+        if 'Ok' not in reply:
+            raise ValueError('niri: %s' % reply.get('Err'))
+        return reply['Ok']
+
+    def query(self, what):
+        return self.request(what)[what]
+
+    def set_width(self, window_id, percent):
+        self.request({'Action': {'SetWindowWidth': {'id': window_id, 'change': {'SetProportion': percent}}}})
 
 
-def retile(workspace_id, config, new_window=None):
-    if PAUSE.exists():
-        return
-    windows = [w for w in query('windows') if w['workspace_id'] == workspace_id]
-    workspace = next((ws for ws in query('workspaces') if ws['id'] == workspace_id), None)
-    output = query('outputs').get((workspace or {}).get('output') or '')
+def workspace_pause(workspace_id):
+    return RUNTIME / f'niri-autotile.workspace-{workspace_id}.off'
+
+
+def retile(niri, workspace_id, config, new_window=None, dry_run=False, verbose=False, ignore_pause=False):
+    """Returns True when done, False when niri has not placed every window yet (caller retries)."""
+    if not ignore_pause and (PAUSE.exists() or workspace_pause(workspace_id).exists()):
+        return True
+    windows = [w for w in niri.query('Windows') if w['workspace_id'] == workspace_id]
+    if any(not w.get('is_floating') and not (w.get('layout') or {}).get('pos_in_scrolling_layout') for w in windows):
+        return False
+    workspace = next((ws for ws in niri.query('Workspaces') if ws['id'] == workspace_id), None)
+    output = niri.query('Outputs').get((workspace or {}).get('output') or '')
     if not output or not output.get('logical'):
+        return True
+    resizes = plan(windows, output['logical']['width'], config, new_window, workspace['output'])
+    if dry_run and not resizes:
+        print(f'workspace {workspace_id}: no changes', flush=True)
+    for window_id, share in resizes:
+        if dry_run or verbose:
+            print(f'workspace {workspace_id}: window {window_id} -> {share:.4f}', flush=True)
+        if not dry_run:
+            niri.set_width(window_id, share * 100)
+    return True
+
+
+def daemon(verbose=False, dry_run=False):
+    config = load_config()
+    reload_requested = threading.Event()
+    signal.signal(signal.SIGHUP, lambda *_: reload_requested.set())
+    niri = Niri()
+    events = socket.socket(socket.AF_UNIX)
+    events.connect(os.environ['NIRI_SOCKET'])
+    efile = events.makefile('rw', buffering=1)
+    efile.write('"EventStream"\n')
+    efile.flush()
+    efile.readline()                       # {"Ok":"Handled"}
+    q = queue.Queue()
+
+    def reader():
+        try:
+            for line in efile:
+                q.put(line)
+        except OSError:
+            pass
+        finally:
+            q.put(None)
+    threading.Thread(target=reader, daemon=True).start()
+
+    known = {}                             # window id -> (workspace_id, is_floating)
+    rows = {}                              # window id -> row inside its column (consume/expel detection)
+    pending = {}                           # workspace_id -> [new_window, due_time, tries]
+    while True:
+        timeout = None
+        if pending:
+            timeout = max(0.0, min(v[1] for v in pending.values()) - time.monotonic())
+        timeout = min(timeout, 0.5) if timeout is not None else 0.5
+        try:
+            line = q.get(timeout=timeout)
+        except queue.Empty:
+            line = ''
+        if reload_requested.is_set():
+            reload_requested.clear()
+            try:
+                config = load_config()
+                print('niri-autotile: config reloaded', flush=True)
+            except ValueError as error:
+                print(f'niri-autotile: reload failed: {error}', file=sys.stderr, flush=True)
+        if line is None:
+            return 0
+        if line:
+            try:
+                event = _json.loads(line)
+            except ValueError:
+                continue
+            if 'WindowsChanged' in event:
+                known = {w['id']: (w['workspace_id'], w['is_floating']) for w in event['WindowsChanged']['windows']}
+            elif 'WindowOpenedOrChanged' in event:
+                w = event['WindowOpenedOrChanged']['window']
+                state = (w['workspace_id'], w['is_floating'])
+                before = known.get(w['id'])
+                known[w['id']] = state
+                if before is None:
+                    schedule(pending, w['workspace_id'], config, w['id'])
+                elif before != state:
+                    schedule(pending, before[0], config)
+                    schedule(pending, w['workspace_id'], config, w['id'])
+            elif 'WindowLayoutsChanged' in event:
+                for wid, layout in event['WindowLayoutsChanged'].get('changes') or []:
+                    pos = (layout or {}).get('pos_in_scrolling_layout')
+                    row = pos[1] if pos else None
+                    if wid in rows and rows[wid] != row and wid in known:
+                        schedule(pending, known[wid][0], config)
+                    rows[wid] = row
+            elif 'WindowClosed' in event:
+                before = known.pop(event['WindowClosed']['id'], None)
+                if before is not None:
+                    schedule(pending, before[0], config)
+        now = time.monotonic()
+        for workspace_id in [k for k, v in pending.items() if v[1] <= now]:
+            new_window, _, tries = pending.pop(workspace_id)
+            try:
+                done = retile(niri, workspace_id, config, new_window, dry_run, verbose)
+            except OSError as error:
+                print('niri-autotile: %s' % error, file=sys.stderr, flush=True)
+                return 0
+            except (ValueError, KeyError, StopIteration) as error:
+                print('niri-autotile: %s' % error, file=sys.stderr, flush=True)
+                done = True
+            if not done and tries < 8:     # niri has not laid the new window out yet: try again in 6 ms
+                pending[workspace_id] = [new_window, time.monotonic() + 0.006, tries + 1]
+
+
+def schedule(pending, workspace_id, config, new_window=None):
+    if workspace_id is None:
         return
-    for window_id, share in plan(windows, output['logical']['width'], config, new_window):
-        subprocess.run(['niri', 'msg', 'action', 'set-window-width', '--id', str(window_id),
-                        '%.4f%%' % (share * 100)], capture_output=True, timeout=5)
-
-
-class Scheduler:
-    """Coalesce bursts of events into one retile per workspace."""
-
-    def __init__(self, config):
-        self.config = config
-        self.lock = threading.Lock()
-        self.pending = {}
-
-    def schedule(self, workspace_id, new_window=None):
-        if workspace_id is None:
-            return
-        with self.lock:
-            first = workspace_id not in self.pending
-            if first or new_window is not None:
-                self.pending[workspace_id] = new_window
-        if first:
-            threading.Timer(self.config['debounce'], self.run, (workspace_id,)).start()
-
-    def run(self, workspace_id):
-        with self.lock:
-            new_window = self.pending.pop(workspace_id, None)
-        try:
-            retile(workspace_id, self.config, new_window)
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-            print('niri-autotile: %s' % error, file=sys.stderr, flush=True)
-
-
-def daemon():
-    scheduler = Scheduler(load_config())
-    known = {}  # window id -> (workspace_id, is_floating)
-    stream = subprocess.Popen(['niri', 'msg', '-j', 'event-stream'],
-                              stdout=subprocess.PIPE, text=True)
-    for line in stream.stdout:
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if 'WindowsChanged' in event:
-            known = {w['id']: (w['workspace_id'], w['is_floating'])
-                     for w in event['WindowsChanged']['windows']}
-        elif 'WindowOpenedOrChanged' in event:
-            w = event['WindowOpenedOrChanged']['window']
-            state = (w['workspace_id'], w['is_floating'])
-            before = known.get(w['id'])
-            known[w['id']] = state
-            if before is None:
-                scheduler.schedule(w['workspace_id'], new_window=w['id'])
-            elif before != state:
-                scheduler.schedule(before[0])
-                scheduler.schedule(w['workspace_id'], new_window=w['id'])
-        elif 'WindowClosed' in event:
-            before = known.pop(event['WindowClosed']['id'], None)
-            if before is not None:
-                scheduler.schedule(before[0])
-    return stream.wait() or 1
-
-
-def notify(message):
-    try:
-        subprocess.run(['notify-send', '-a', 'niri', '-t', '2000', 'Auto-tiling', message],
-                       capture_output=True, timeout=3)
-    except (OSError, subprocess.SubprocessError):
-        print(message)
-
-
-def toggle():
-    if PAUSE.exists():
-        PAUSE.unlink()
-        notify('On: columns fill the screen')
+    if workspace_id in pending:
+        if new_window is not None:
+            pending[workspace_id][0] = new_window
     else:
-        PAUSE.touch()
-        notify('Paused: plain niri scrolling')
-    return 0
+        pending[workspace_id] = [new_window, time.monotonic() + config['debounce'], 0]
+
+
+def focused(niri):
+    ws = next((w for w in niri.query('Workspaces') if w.get('is_focused')), None)
+    if ws is None:
+        raise ValueError('no focused workspace')
+    return ws['id']
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Auto-fill niri columns")
+    parser.add_argument('--version', action='version', version=VERSION)
+    parser.add_argument('--verbose', action='store_true')
+    parser.add_argument('--dry-run', action='store_true')
+    sub = parser.add_subparsers(dest='command')
+    toggle_parser = sub.add_parser('toggle')
+    toggle_parser.add_argument('--workspace', action='store_true')
+    for name in ('pause', 'resume', 'status', 'retile', 'plan', 'check-config'):
+        sub.add_parser(name)
+    args = parser.parse_args()
+    try:
+        if args.command == 'check-config':
+            load_config()
+            print('Configuration OK')
+        elif args.command in ('toggle', 'pause', 'resume'):
+            path = workspace_pause(focused(Niri())) if args.command == 'toggle' and args.workspace else PAUSE
+            paused = args.command == 'pause' or (args.command == 'toggle' and not path.exists())
+            if paused:
+                path.touch()
+            else:
+                path.unlink(missing_ok=True)
+            print('Paused' if paused else 'Resumed')
+        elif args.command == 'status':
+            result = subprocess.run(['systemctl', '--user', 'is-active', 'niri-autotile.service'],
+                                    capture_output=True, text=True, check=False)
+            print(f"Service: {result.stdout.strip() or 'unknown'}; global: {'paused' if PAUSE.exists() else 'running'}")
+            try:
+                ws = focused(Niri())
+                print(f"Workspace {ws}: {'paused' if workspace_pause(ws).exists() else 'running'}")
+            except (OSError, KeyError, ValueError):
+                pass
+            return 0 if result.returncode == 0 else 1
+        elif args.command in ('plan', 'retile'):
+            niri = Niri()
+            done = retile(niri, focused(niri), load_config(), dry_run=args.command == 'plan',
+                          verbose=args.command == 'retile', ignore_pause=True)
+            if not done:
+                raise ValueError('workspace layout not ready; try again')
+        else:
+            return daemon(args.verbose, args.dry_run)
+        return 0
+    except (OSError, KeyError, ValueError) as error:
+        print(f'niri-autotile: {error}', file=sys.stderr)
+        return 1
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['toggle']:
-        sys.exit(toggle())
-    if sys.argv[1:]:
-        sys.exit(__doc__)
-    sys.exit(daemon())
+    sys.exit(main())

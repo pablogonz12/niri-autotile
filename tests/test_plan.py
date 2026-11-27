@@ -1,7 +1,7 @@
 import importlib.machinery
 import importlib.util
-from pathlib import Path
 import unittest
+from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / 'niri-autotile'
 loader = importlib.machinery.SourceFileLoader('niri_autotile', str(SCRIPT))
@@ -20,6 +20,28 @@ def window(id, column, width, row=1, app_id='foot', floating=False):
 
 
 class PlanTest(unittest.TestCase):
+    def test_rules_and_output_override(self):
+        config = autotile.validate_config({'rules': [
+            {'app_id': '^term$', 'alone_width': 0.67, 'min_output_width': 3000},
+            {'app_id': '^steam$', 'title': 'chat', 'width': 0.28},
+            {'app_id': '^ignore$', 'skip': True},
+        ], 'outputs': {'DP-1': {'max_columns': 4}}})
+        self.assertEqual(autotile.plan([window(1, 1, 1000, app_id='term')], 3200, config), [(1, 0.67)])
+        self.assertEqual(autotile.plan([window(1, 1, 1000, app_id='term')], 2500, config), [(1, 1.0)])
+        side = window(2, 2, 1000, app_id='steam')
+        side['title'] = 'chat'
+        self.assertEqual(autotile.plan([window(1, 1, 1000), side], 2500, config), [(1, 0.72), (2, 0.28)])
+        self.assertEqual(autotile.plan([window(1, 1, 1000, app_id='ignore')], 2500, config), [])
+        self.assertEqual(len(autotile.plan([window(i, i, 100) for i in range(4)], 2500, config, output_name='DP-1')), 4)
+
+    def test_invalid_configs(self):
+        for value in ({'rules': [{'app_id': '[', 'skip': True}]},
+                      {'rules': [{'app_id': 'x', 'width': 0}]},
+                      {'rules': [{'app_id': 'x', 'skip': 1}]},
+                      {'outputs': {'DP-1': {'max_columns': True}}},
+                      {'debounce': 'fast'}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                autotile.validate_config(value)
     def test_single_window_fills_monitor(self):
         self.assertEqual(autotile.plan([window(1, 1, 1280)], WIDE, CONFIG, 1), [(1, 1.0)])
 
