@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v4.2
 - Keybind commands start about 3× faster (≈55 ms → ≈15 ms): no argparse on the
   common command lines, lazy imports, and `make install` now installs a
   byte-compiled module behind a small launcher.
