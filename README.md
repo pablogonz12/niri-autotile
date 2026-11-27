@@ -226,7 +226,9 @@ python3 -m unittest discover -s tests   # unit tests + a fake niri socket
   deferred because grouping needs several focus-dependent actions that niri
   can't apply atomically, so a keypress in between could rearrange the wrong
   column. `modules.tabs = true` is rejected until it's reliable.
-- **Master-stack layout** as a per-workspace `layout = "master"`.
+- **Fill the view after closing a window** (niri discussions #2815, #4327).
+  This needs an IPC action that scrolls the view without moving focus, and
+  niri 26.04 doesn't have one yet.
 
 ## Related projects
 
