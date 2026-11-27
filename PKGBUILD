@@ -1,5 +1,5 @@
 pkgname=niri-autotile
-pkgver=4.0.0
+pkgver=4.1.0
 pkgrel=1
 pkgdesc="Automatic column filling for niri"
 arch=('any')

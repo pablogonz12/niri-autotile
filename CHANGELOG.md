@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v4.1
 - Fixed: opening the third or fourth window could leave the strip hanging off
   one edge with empty space at the other, because niri keeps its scroll
   position when the new column shrinks. The view now snaps back to whole
