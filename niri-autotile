@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """Hyprland-style auto-fill on top of niri's scrolling canvas."""
-import argparse
+# Keep imports cheap: keybinds start this file for every scratchpad/focus/toggle press.
+# argparse (and, on 3.14, the colour/dataclass modules it pulls in), subprocess,
+# threading and queue are imported only where they are used.
 import json as _json
 import re
 import os
 from pathlib import Path
-import queue
-import signal
 import socket
-import subprocess
 import sys
-import threading
 import time
 import tomllib
 
@@ -362,8 +360,17 @@ def retile(niri, workspace_id, config, new_window=None, dry_run=False, verbose=F
 
 def daemon(verbose=False, dry_run=False):
     config = load_config()
+    import queue
+    import signal
+    import threading
     reload_requested = threading.Event()
-    signal.signal(signal.SIGHUP, lambda *_: reload_requested.set())
+    q = queue.Queue()
+
+    def on_hup(*_):
+        reload_requested.set()
+        # Wake the main loop without touching the queue's lock from inside a signal handler.
+        threading.Thread(target=q.put, args=('',), daemon=True).start()
+    signal.signal(signal.SIGHUP, on_hup)
     niri = Niri()
     events = socket.socket(socket.AF_UNIX)
     events.connect(os.environ['NIRI_SOCKET'])
@@ -371,7 +378,6 @@ def daemon(verbose=False, dry_run=False):
     efile.write('"EventStream"\n')
     efile.flush()
     efile.readline()                       # {"Ok":"Handled"}
-    q = queue.Queue()
 
     def reader():
         try:
@@ -421,7 +427,6 @@ def daemon(verbose=False, dry_run=False):
         dues = [v[1] for v in pending.values()] + [v[0] for v in aligning.values()]
         if dues:
             timeout = max(0.0, min(dues) - time.monotonic())
-        timeout = min(timeout, 0.5) if timeout is not None else 0.5
         try:
             line = q.get(timeout=timeout)
         except queue.Empty:
@@ -472,7 +477,7 @@ def daemon(verbose=False, dry_run=False):
                         schedule(pending, known[wid][0], config, expelled)
                     rows[wid] = row
                     if wid in known and known[wid][0] in aligning:
-                        want_align(known[wid][0], overflow=aligning[known[wid][0]][3])
+                        want_align(known[wid][0], 0.003, aligning[known[wid][0]][3])
             elif 'WindowClosed' in event:
                 wid = event['WindowClosed']['id']
                 before = known.pop(wid, None)
@@ -508,12 +513,12 @@ def daemon(verbose=False, dry_run=False):
             if not done and tries < 8:     # niri has not laid the new window out yet: try again in 6 ms
                 pending[workspace_id] = [new_window, time.monotonic() + 0.006, tries + 1]
             elif done:
-                want_align(workspace_id)
+                want_align(workspace_id, 0.008)
         now = time.monotonic()
         for workspace_id in [k for k, v in aligning.items() if v[0] <= now]:
             due, deadline, steps, overflow = aligning.pop(workspace_id)
             if workspace_id in pending:    # a retile is coming; align after it
-                aligning[workspace_id] = [now + 0.03, deadline, steps, overflow]
+                aligning[workspace_id] = [now + 0.01, deadline, steps, overflow]
                 continue
             try:
                 finished = align_view(niri, workspace_id, config, sent, verbose, overflow)
@@ -525,7 +530,7 @@ def daemon(verbose=False, dry_run=False):
                 finished = True
             steps += finished == 'moved'
             if finished is not True and now < deadline and steps < 3:
-                aligning[workspace_id] = [now + 0.04, deadline, steps, overflow]
+                aligning[workspace_id] = [now + 0.025, deadline, steps, overflow]
 
 
 def align_view(niri, workspace_id, config, sent, verbose=False, overflow=True):
@@ -623,6 +628,7 @@ def focus_or_spawn(niri, pattern, command):
             return (bool(w.get('is_focused')), value.get('secs', 0), value.get('nanos', 0))
         niri.request({'Action': {'FocusWindow': {'id': max(matches, key=timestamp)['id']}}})
     else:
+        import subprocess
         subprocess.Popen(command, start_new_session=True, close_fds=True)
 
 
@@ -673,6 +679,7 @@ def scratchpad(niri, config, operation, name=None):
     pad = pads[name]
     found = [w for w in windows if matches(pad, w)]
     if not found:
+        import subprocess
         subprocess.Popen(pad['command'], start_new_session=True, close_fds=True)
         print(f'{name}: started')
     elif len(found) > 1:
@@ -689,7 +696,46 @@ def scratchpad(niri, config, operation, name=None):
                        'reference': {'Id': holding['id']}, 'focus': False})
 
 
-def main():
+class Args:
+    """What argparse would return, for the command lines keybinds use."""
+
+    def __init__(self, command=None, **kw):
+        self.command, self.verbose, self.dry_run = command, False, False
+        self.__dict__.update(kw)
+
+
+def fast_args(argv):
+    """Parse the common command lines without argparse; None means 'use argparse'."""
+    if any(a in ('-h', '--help') for a in argv[:3]):
+        return None
+    flags = {'--verbose', '--dry-run'}
+    if all(a in flags for a in argv):
+        return Args(verbose='--verbose' in argv, dry_run='--dry-run' in argv)
+    head, rest = argv[0], argv[1:]
+    if head in ('pause', 'resume', 'status', 'plan', 'check-config', 'focus-last') and not rest:
+        return Args(head)
+    if head == 'toggle' and rest in ([], ['--workspace']):
+        return Args(head, workspace=bool(rest))
+    if head == 'retile' and rest in ([], ['--all']):
+        return Args(head, all=bool(rest))
+    if head == 'scratchpad' and rest in (['list'], ['show-all']):
+        return Args(head, scratch_command=rest[0])
+    if head == 'scratchpad' and len(rest) == 2 and rest[0] == 'toggle' and not rest[1].startswith('-'):
+        return Args(head, scratch_command='toggle', name=rest[1])
+    if head == 'focus-or-spawn' and len(rest) >= 1 and not rest[0].startswith('-'):
+        return Args(head, app_id_regex=rest[0], spawn_command=rest[1:])
+    return None
+
+
+def parse_args():
+    argv = sys.argv[1:]
+    if argv == ['--version']:
+        print(VERSION)
+        sys.exit(0)
+    args = fast_args(argv)
+    if args is not None:
+        return args
+    import argparse
     parser = argparse.ArgumentParser(description="Auto-fill niri columns")
     parser.add_argument('--version', action='version', version=VERSION)
     parser.add_argument('--verbose', action='store_true')
@@ -716,7 +762,11 @@ def main():
     scratch_sub.add_parser('show-all', help='recover every matching window')
     scratch_toggle = scratch_sub.add_parser('toggle', help='show, hide, or spawn a scratchpad')
     scratch_toggle.add_argument('name')
-    args = parser.parse_args()
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
     try:
         if args.command == 'check-config':
             config = load_config()
@@ -737,6 +787,7 @@ def main():
                 path.unlink(missing_ok=True)
             print('Paused' if paused else 'Resumed')
         elif args.command == 'status':
+            import subprocess
             result = subprocess.run(['systemctl', '--user', 'is-active', 'niri-autotile.service'],
                                     capture_output=True, text=True, check=False)
             print(f"Service: {result.stdout.strip() or 'unknown'}; global: {'paused' if PAUSE.exists() else 'running'}")

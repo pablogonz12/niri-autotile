@@ -23,7 +23,7 @@ It's a single Python file (3.11+) with no dependencies.
 ```sh
 git clone https://github.com/pablogonz12/niri-autotile.git
 cd niri-autotile
-make install                      # ~/.local/bin + systemd user unit
+make install                      # ~/.local/bin launcher, ~/.local/lib module, user unit
 systemctl --user daemon-reload
 systemctl --user enable --now niri-autotile.service
 ```

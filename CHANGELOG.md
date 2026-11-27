@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+- Keybind commands start about 3× faster (≈55 ms → ≈15 ms): no argparse on the
+  common command lines, lazy imports, and `make install` now installs a
+  byte-compiled module behind a small launcher.
+- The view realigns as soon as clients take their new width (a few ms after
+  their commit instead of up to ~40 ms later), so the scroll-back is shorter.
+- The daemon no longer wakes every 0.5 s while idle; SIGHUP reload wakes it.
+
 ## v4.1
 - Fixed: opening the third or fourth window could leave the strip hanging off
   one edge with empty space at the other, because niri keeps its scroll
