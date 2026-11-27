@@ -2,8 +2,9 @@
 
 ## v4 development preview (incomplete)
 Workspace layout ownership, opt-in focus and scratchpad commands, retile --all
-and clearer connection errors. Tabs, reconnect reconciliation and manual-resize
-ownership are not yet implemented; this preview is not recommended for deployment.
+and clearer connection errors. Adds heuristic manual-resize ownership and
+request-socket reconnect reconciliation. Tabs are not yet implemented; this
+preview is not recommended for deployment.
 
 ## v3
 Generic regex rules, output overrides, persistent IPC reconnect, config reload,

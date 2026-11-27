@@ -88,8 +88,6 @@ def validate_config(user):
             raise ValueError(f"modules.{key} is not implemented")
     if cfg["manual_resize"] not in ("keep-until-change", "never-touch"):
         raise ValueError("manual_resize must be keep-until-change or never-touch")
-    if cfg["manual_resize"] == "never-touch":
-        raise ValueError("manual_resize never-touch is not implemented yet")
     if not isinstance(cfg["scratchpad_workspace"], str) or not cfg["scratchpad_workspace"]:
         raise ValueError("scratchpad_workspace must be a nonempty string")
     if not isinstance(cfg["scratchpads"], dict):
@@ -140,7 +138,7 @@ def action(window, config, key, output_width=0):
                  and (key != "alone_width" or output_width >= r.get("min_output_width", 0))), None)
 
 
-def plan(windows, output_width, config, new_window=None, output_name=None):
+def plan(windows, output_width, config, new_window=None, output_name=None, user_sized=None):
     """Return (window id, proportion) pairs for a single workspace."""
     if any((w.get("app_id") or "").startswith(tuple(config["skip_app_ids"]))
            or action(w, config, "skip") for w in windows):
@@ -160,18 +158,26 @@ def plan(windows, output_width, config, new_window=None, output_name=None):
     if not count:
         return []
     targets = [w for _, w in columns.values()]
+    protected = {w["layout"]["pos_in_scrolling_layout"][0] for w in windows
+                 if w["id"] in (user_sized or set()) and
+                 (w.get("layout") or {}).get("pos_in_scrolling_layout")}
+    protected_width = sum(w["layout"]["tile_size"][0] / output_width
+                          for w in targets if w["layout"]["pos_in_scrolling_layout"][0] in protected)
+    targets = [w for w in targets if w["layout"]["pos_in_scrolling_layout"][0] not in protected]
+    if not targets or protected_width >= 1:
+        return []
     shares = {}
     if count <= max_columns:
-        share = 1 / count
+        share = max(0, 1 - protected_width) / len(targets)
         if count == 1:
             share = action(targets[0], config, "alone_width", output_width) or share
         else:
             fixed = {w["id"]: action(w, config, "width") for w in targets}
             fixed = {k: v for k, v in fixed.items() if v is not None}
-            remaining = count - len(fixed)
             # Impossible combinations are ignored, rather than creating zero or negative widths.
-            if remaining and sum(fixed.values()) < 1:
-                shares = {w["id"]: fixed.get(w["id"], (1 - sum(fixed.values())) / remaining) for w in targets}
+            remaining = len(targets) - len(fixed)
+            if remaining and sum(fixed.values()) < 1 - protected_width:
+                shares = {w["id"]: fixed.get(w["id"], (1 - protected_width - sum(fixed.values())) / remaining) for w in targets}
     elif new_window is not None:
         targets = [w for w in targets if w["id"] == new_window]
         share = 1 / max_columns
@@ -195,11 +201,15 @@ class Niri:
         if not self.path:
             raise ValueError('NIRI_SOCKET is not set; run inside a niri session')
         self.sock = self.file = None
+        self.on_reconnect = None
         self.connect()
 
     def connect(self):
         if self.file:
-            self.file.close()
+            try:
+                self.file.close()
+            except OSError:
+                pass
         if self.sock:
             self.sock.close()
         self.sock = socket.socket(socket.AF_UNIX)
@@ -223,6 +233,8 @@ class Niri:
                 if attempt:
                     raise
                 self.connect()
+                if self.on_reconnect:
+                    self.on_reconnect()
         if 'Ok' not in reply:
             raise ValueError('niri: %s' % reply.get('Err'))
         return reply['Ok']
@@ -238,7 +250,8 @@ def workspace_pause(workspace_id):
     return RUNTIME / f'niri-autotile.workspace-{workspace_id}.off'
 
 
-def retile(niri, workspace_id, config, new_window=None, dry_run=False, verbose=False, ignore_pause=False):
+def retile(niri, workspace_id, config, new_window=None, dry_run=False, verbose=False, ignore_pause=False,
+           user_sized=None, record_resize=None):
     """Returns True when done, False when niri has not placed every window yet (caller retries)."""
     if not ignore_pause and (PAUSE.exists() or workspace_pause(workspace_id).exists()):
         return True
@@ -255,13 +268,15 @@ def retile(niri, workspace_id, config, new_window=None, dry_run=False, verbose=F
     output = niri.query('Outputs').get((workspace or {}).get('output') or '')
     if not output or not output.get('logical'):
         return True
-    resizes = plan(windows, output['logical']['width'], config, new_window, workspace['output'])
+    resizes = plan(windows, output['logical']['width'], config, new_window, workspace['output'], user_sized)
     if dry_run and not resizes:
         print(f'workspace {workspace_id}: no changes', flush=True)
     for window_id, share in resizes:
         if dry_run or verbose:
             print(f'workspace {workspace_id}: window {window_id} -> {share:.4f}', flush=True)
         if not dry_run:
+            if record_resize:
+                record_resize(window_id, share * output['logical']['width'])
             niri.set_width(window_id, share * 100)
     return True
 
@@ -293,6 +308,26 @@ def daemon(verbose=False, dry_run=False):
     rows = {}                              # window id -> row inside its column (consume/expel detection)
     pending = {}                           # workspace_id -> [new_window, due_time, tries]
     workspace_outputs = None
+    widths = {}
+    sent = {}
+    user_sized = set()
+
+    def snapshot():
+        nonlocal known, rows, widths, workspace_outputs
+        windows = niri.query('Windows')
+        niri.query('Outputs')
+        workspaces = niri.query('Workspaces')
+        known = {w['id']: (w['workspace_id'], w['is_floating']) for w in windows}
+        rows = {w['id']: ((w.get('layout') or {}).get('pos_in_scrolling_layout') or [None, None])[1]
+                for w in windows}
+        widths = {w['id']: (w.get('layout') or {}).get('tile_size', [None])[0] for w in windows}
+        workspace_outputs = {w['id']: w.get('output') for w in workspaces}
+        for ws in set(pending) - set(workspace_outputs):
+            pending.pop(ws)
+        user_sized.intersection_update(known)
+
+    snapshot()
+    niri.on_reconnect = snapshot
     while True:
         timeout = None
         if pending:
@@ -310,7 +345,7 @@ def daemon(verbose=False, dry_run=False):
             except ValueError as error:
                 print(f'niri-autotile: reload failed: {error}', file=sys.stderr, flush=True)
         if line is None:
-            return 0
+            return 1
         if line:
             try:
                 event = _json.loads(line)
@@ -324,6 +359,10 @@ def daemon(verbose=False, dry_run=False):
                 before = known.get(w['id'])
                 known[w['id']] = state
                 if before is None:
+                    layout = w.get('layout') or {}
+                    widths[w['id']] = layout.get('tile_size', [None])[0]
+                    pos = layout.get('pos_in_scrolling_layout')
+                    rows[w['id']] = pos[1] if pos else None
                     schedule(pending, w['workspace_id'], config, w['id'])
                 elif before != state:
                     schedule(pending, before[0], config)
@@ -332,11 +371,23 @@ def daemon(verbose=False, dry_run=False):
                 for wid, layout in event['WindowLayoutsChanged'].get('changes') or []:
                     pos = (layout or {}).get('pos_in_scrolling_layout')
                     row = pos[1] if pos else None
+                    width = (layout or {}).get('tile_size', [None])[0]
+                    if (config['manual_resize'] == 'never-touch' and wid in known
+                            and width is not None and widths.get(wid) is not None and width != widths[wid]):
+                        recent = sent.get(wid)
+                        if not recent or time.monotonic() - recent[1] > 0.3 or abs(width - recent[0]) > max(10, recent[0] * 0.05):
+                            user_sized.add(wid)
+                    widths[wid] = width
                     if wid in rows and rows[wid] != row and wid in known:
                         schedule(pending, known[wid][0], config)
                     rows[wid] = row
             elif 'WindowClosed' in event:
-                before = known.pop(event['WindowClosed']['id'], None)
+                wid = event['WindowClosed']['id']
+                before = known.pop(wid, None)
+                user_sized.discard(wid)
+                rows.pop(wid, None)
+                widths.pop(wid, None)
+                sent.pop(wid, None)
                 if before is not None:
                     schedule(pending, before[0], config)
             elif 'WorkspacesChanged' in event:
@@ -351,10 +402,12 @@ def daemon(verbose=False, dry_run=False):
         for workspace_id in [k for k, v in pending.items() if v[1] <= now]:
             new_window, _, tries = pending.pop(workspace_id)
             try:
-                done = retile(niri, workspace_id, config, new_window, dry_run, verbose)
+                done = retile(niri, workspace_id, config, new_window, dry_run, verbose,
+                              user_sized=user_sized if config['manual_resize'] == 'never-touch' else None,
+                              record_resize=lambda wid, width: sent.update({wid: (width, time.monotonic())}))
             except OSError as error:
                 print('niri-autotile: %s' % error, file=sys.stderr, flush=True)
-                return 0
+                return 1
             except (ValueError, KeyError, StopIteration) as error:
                 print('niri-autotile: %s' % error, file=sys.stderr, flush=True)
                 done = True

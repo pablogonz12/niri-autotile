@@ -1,7 +1,6 @@
 # niri-autotile
 
-> **v4 development preview:** incomplete; persistent manual-resize ownership
-> and reconnect reconciliation are not implemented. Use v3 for production.
+> **v4 development preview:** incomplete. Use v3 for production.
 
 An optional Hyprland-style auto-fill daemon for [niri](https://github.com/YaLTeR/niri).
 It automatically sizes columns to fill the output while preserving niri's scrolling
@@ -79,7 +78,8 @@ Alt+Tab { spawn "niri-autotile" "focus-last"; }
 The IPC window data in niri 26.4
 does not expose fullscreen/maximized flags; this preview only skips those
 columns if a future IPC happens to provide `is_fullscreen` or `is_maximized`.
-It cannot distinguish manual from daemon resizes reliably yet.
+Manual resize detection is heuristic: changes near a recent daemon resize may
+be mistaken for its own, and compositor layout changes may appear manual.
 
 ## Scratchpad
 
@@ -144,6 +144,7 @@ Copy `config.example.toml` to `$XDG_CONFIG_HOME/niri-autotile/config.toml`
 | `skip_app_ids` | gamescope, steam_app_, mpv, vlc, org.videolan.VLC | App ID prefixes that skip the entire workspace, including floating windows |
 | `tolerance` | 0.03 | Fractional difference below which no resize is sent |
 | `debounce` | 0.004 | Event coalescing delay in seconds |
+| `manual_resize` | `keep-until-change` | `never-touch` protects manually resized columns until the window closes or the daemon restarts |
 | `outputs` | empty | Per-output tables; `max_columns` overrides the auto limit |
 | `rules` | empty | Ordered array of rule tables |
 

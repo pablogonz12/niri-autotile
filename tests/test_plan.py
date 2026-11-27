@@ -20,6 +20,11 @@ def window(id, column, width, row=1, app_id='foot', floating=False):
 
 
 class PlanTest(unittest.TestCase):
+    def test_user_sized_column_shares_remainder(self):
+        config = autotile.validate_config({'manual_resize': 'never-touch'})
+        windows = [window(1, 1, 400), window(2, 1, 400, row=2), window(3, 2, 100)]
+        self.assertEqual(autotile.plan(windows, 1000, config, user_sized={2}), [(3, 0.6)])
+
     def test_module_validation(self):
         self.assertFalse(autotile.validate_config({})['modules'].get('focus', False))
         with self.assertRaisesRegex(ValueError, 'not implemented'):

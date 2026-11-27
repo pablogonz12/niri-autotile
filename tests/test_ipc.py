@@ -66,8 +66,8 @@ class IPCtest(unittest.TestCase):
                     with request, events, request.makefile('rwb') as r, events.makefile('rwb') as e:
                         e.readline()
                         e.write(b'{"Ok":"Handled"}\n')
-                        e.write((json.dumps({'WindowOpenedOrChanged': {'window': windows[0]}}) + '\n').encode())
                         e.flush()
+                        snapshot = True
                         while True:
                             line = r.readline()
                             if not line:
@@ -77,11 +77,15 @@ class IPCtest(unittest.TestCase):
                                 actions.append(req)
                                 reply = 'Handled'
                             else:
-                                values = {'Windows': windows, 'Workspaces': [{'id': 1, 'output': 'DP-1'}],
+                                values = {'Windows': [] if snapshot else windows, 'Workspaces': [{'id': 1, 'output': 'DP-1'}],
                                           'Outputs': {'DP-1': {'logical': {'width': 1000}}}}
                                 reply = {req: values[req]}
                             r.write((json.dumps({'Ok': reply}) + '\n').encode())
                             r.flush()
+                            if snapshot and req == 'Workspaces':
+                                snapshot = False
+                                e.write((json.dumps({'WindowOpenedOrChanged': {'window': windows[0]}}) + '\n').encode())
+                                e.flush()
                             if actions:
                                 break
                 except (OSError, ValueError, KeyError) as exc:
@@ -95,7 +99,7 @@ class IPCtest(unittest.TestCase):
             server.close()
             self.assertFalse(thread.is_alive())
             self.assertEqual(errors, [])
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
             self.assertEqual(actions[0]['Action']['SetWindowWidth']['change'], {'SetProportion': 100.0})
 
 
