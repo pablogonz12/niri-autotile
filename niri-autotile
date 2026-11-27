@@ -21,6 +21,7 @@ DEFAULTS = {
     "tolerance": 0.03, "debounce": 0.004, "rules": [], "outputs": {},
     "modules": {}, "workspaces": {}, "scratchpads": {},
     "scratchpad_workspace": "scratchpad", "manual_resize": "keep-until-change",
+    "align_view": True,
 }
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "niri-autotile/config.toml"
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
@@ -86,6 +87,8 @@ def validate_config(user):
             raise ValueError(f"modules.{key} must be a boolean")
         if enabled and key == "tabs":
             raise ValueError(f"modules.{key} is not implemented")
+    if not isinstance(cfg["align_view"], bool):
+        raise ValueError("align_view must be a boolean")
     if cfg["manual_resize"] not in ("keep-until-change", "never-touch"):
         raise ValueError("manual_resize must be keep-until-change or never-touch")
     if not isinstance(cfg["scratchpad_workspace"], str) or not cfg["scratchpad_workspace"]:
@@ -138,14 +141,61 @@ def action(window, config, key, output_width=0):
                  and (key != "alone_width" or output_width >= r.get("min_output_width", 0))), None)
 
 
+def max_columns_for(config, output_width, output_name=None):
+    wide = output_width >= config["wide_output_width"]
+    return config["outputs"].get(output_name, {}).get(
+        "max_columns", config["max_columns_wide"] if wide else config["max_columns_narrow"])
+
+
+def top_tiles(windows):
+    """The top tiled window of each column, left to right."""
+    columns = {}
+    for w in windows:
+        pos = (w.get("layout") or {}).get("pos_in_scrolling_layout")
+        if w.get("is_floating") or not pos:
+            continue
+        if pos[0] not in columns or pos[1] < columns[pos[0]]["layout"]["pos_in_scrolling_layout"][1]:
+            columns[pos[0]] = w
+    return [columns[c] for c in sorted(columns)]
+
+
+def view_fix(windows, output_width, max_columns):
+    """How to scroll the view so columns that fit the screen also sit on it.
+
+    niri keeps its view offset when columns shrink, so after autofill a strip
+    that now fits can still hang off one edge with empty space at the other.
+    Returns None (fine), "center" (all columns visible but off-centre: niri's
+    center-visible-columns fixes it without moving focus), or "first"/"last"
+    (a column is off screen: focus it so niri scrolls, then refocus).
+    """
+    tiles = top_tiles(windows)
+    if len(tiles) < 2 or len(tiles) > max_columns:
+        return None
+    xs = [(w["layout"].get("tile_pos_in_workspace_view") or [None])[0] for w in tiles]
+    ws = [w["layout"]["tile_size"][0] for w in tiles]
+    gaps = [xs[i + 1] - xs[i] - ws[i] for i in range(len(tiles) - 1)
+            if xs[i] is not None and xs[i + 1] is not None]
+    gap = max(0.0, min(gaps)) if gaps else 0.0
+    used = sum(ws) + gap * (len(tiles) + 1)
+    if used > output_width + 2:
+        return None                        # doesn't fit (yet): niri scrolling is right
+    if used < output_width * 0.97:
+        return None                        # doesn't fill the screen: the user's layout, leave the view alone
+    if xs[0] is None or xs[0] < -1:
+        return "first"
+    if xs[-1] is None or xs[-1] + ws[-1] > output_width + 1:
+        return "last"
+    left, right = xs[0], output_width - (xs[-1] + ws[-1])
+    # Proportions round to whole pixels, so a few px of asymmetry is normal.
+    return "center" if abs(left - right) > max(4.0, gap) else None
+
+
 def plan(windows, output_width, config, new_window=None, output_name=None, user_sized=None):
     """Return (window id, proportion) pairs for a single workspace."""
     if any((w.get("app_id") or "").startswith(tuple(config["skip_app_ids"]))
            or action(w, config, "skip") for w in windows):
         return []
-    wide = output_width >= config["wide_output_width"]
-    max_columns = config["outputs"].get(output_name, {}).get(
-        "max_columns", config["max_columns_wide"] if wide else config["max_columns_narrow"])
+    max_columns = max_columns_for(config, output_width, output_name)
     columns = {}
     for w in windows:
         pos = (w.get("layout") or {}).get("pos_in_scrolling_layout")
@@ -312,6 +362,13 @@ def daemon(verbose=False, dry_run=False):
     widths = {}
     sent = {}                              # (workspace_id, column index) -> (target px, monotonic time)
     user_sized = set()
+    aligning = {}                          # workspace_id -> [due_time, deadline, steps]
+
+    def want_align(workspace_id, delay=0.03):
+        if config['align_view'] and not dry_run and workspace_id is not None:
+            now = time.monotonic()
+            due, deadline, steps = aligning.get(workspace_id, [now + delay, now + 1.5, 0])
+            aligning[workspace_id] = [min(due, now + delay), deadline, steps]
 
     def snapshot():
         nonlocal known, rows, widths, workspace_outputs
@@ -331,8 +388,9 @@ def daemon(verbose=False, dry_run=False):
     niri.on_reconnect = snapshot
     while True:
         timeout = None
-        if pending:
-            timeout = max(0.0, min(v[1] for v in pending.values()) - time.monotonic())
+        dues = [v[1] for v in pending.values()] + [v[0] for v in aligning.values()]
+        if dues:
+            timeout = max(0.0, min(dues) - time.monotonic())
         timeout = min(timeout, 0.5) if timeout is not None else 0.5
         try:
             line = q.get(timeout=timeout)
@@ -379,8 +437,12 @@ def daemon(verbose=False, dry_run=False):
                         user_sized.add(wid)
                     widths[wid] = width
                     if wid in rows and rows[wid] != row and wid in known:
-                        schedule(pending, known[wid][0], config)
+                        # Expelled into its own column (Mod+Period): size it like a new window.
+                        expelled = wid if row == 1 and (rows[wid] or 0) > 1 else None
+                        schedule(pending, known[wid][0], config, expelled)
                     rows[wid] = row
+                    if wid in known and known[wid][0] in aligning:
+                        want_align(known[wid][0])
             elif 'WindowClosed' in event:
                 wid = event['WindowClosed']['id']
                 before = known.pop(wid, None)
@@ -389,6 +451,9 @@ def daemon(verbose=False, dry_run=False):
                 widths.pop(wid, None)
                 if before is not None:
                     schedule(pending, before[0], config)
+            elif 'WorkspaceActivated' in event:
+                if event['WorkspaceActivated'].get('focused'):
+                    want_align(event['WorkspaceActivated']['id'], 0.05)
             elif 'WorkspacesChanged' in event:
                 current = {workspace['id']: workspace.get('output')
                            for workspace in event['WorkspacesChanged']['workspaces']}
@@ -412,6 +477,57 @@ def daemon(verbose=False, dry_run=False):
                 done = True
             if not done and tries < 8:     # niri has not laid the new window out yet: try again in 6 ms
                 pending[workspace_id] = [new_window, time.monotonic() + 0.006, tries + 1]
+            elif done:
+                want_align(workspace_id)
+        now = time.monotonic()
+        for workspace_id in [k for k, v in aligning.items() if v[0] <= now]:
+            due, deadline, steps = aligning.pop(workspace_id)
+            if workspace_id in pending:    # a retile is coming; align after it
+                aligning[workspace_id] = [now + 0.03, deadline, steps]
+                continue
+            try:
+                finished = align_view(niri, workspace_id, config, sent, verbose)
+            except OSError as error:
+                print('niri-autotile: %s' % error, file=sys.stderr, flush=True)
+                return 1
+            except (ValueError, KeyError) as error:
+                print('niri-autotile: %s' % error, file=sys.stderr, flush=True)
+                finished = True
+            steps += finished == 'moved'
+            if finished is not True and now < deadline and steps < 3:
+                aligning[workspace_id] = [now + 0.04, deadline, steps]
+
+
+def align_view(niri, workspace_id, config, sent, verbose=False):
+    """One alignment step for a workspace. Returns True when finished, False to check again later."""
+    workspace = next((ws for ws in niri.query('Workspaces') if ws['id'] == workspace_id), None)
+    if not workspace or not workspace.get('is_focused'):
+        return True                        # actions act on the focused workspace only
+    output = niri.query('Outputs').get(workspace.get('output') or '')
+    if not output or not output.get('logical'):
+        return True
+    width = output['logical']['width']
+    windows = [w for w in niri.query('Windows') if w['workspace_id'] == workspace_id]
+    now = time.monotonic()
+    for w in top_tiles(windows):           # wait until clients have taken their new widths
+        recent = sent.get((workspace_id, w['layout']['pos_in_scrolling_layout'][0]))
+        if recent and now - recent[1] < RESIZE_WINDOW and \
+                abs(w['layout']['tile_size'][0] - recent[0]) > max(24, recent[0] * 0.05):
+            return False
+    fix = view_fix(windows, width, max_columns_for(config, width, workspace.get('output')))
+    if fix is None:
+        return True
+    if verbose:
+        print(f'workspace {workspace_id}: align view ({fix})', flush=True)
+    if fix == 'center':
+        niri.request({'Action': {'CenterVisibleColumns': {}}})
+        return True
+    focused_window = next((w for w in windows if w.get('is_focused')), None)
+    if focused_window is None or focused_window.get('is_floating'):
+        return True                        # don't pull focus away from a floating window
+    niri.request({'Action': {'FocusColumnFirst' if fix == 'first' else 'FocusColumnLast': {}}})
+    niri.request({'Action': {'FocusWindow': {'id': focused_window['id']}}})
+    return 'moved'                         # check again: may still need centring
 
 
 # Clients commit their new size a little after our request (slow toolkits take
