@@ -9,6 +9,16 @@ tolerance = 0.03
 # Event coalescing delay, in seconds.
 debounce = 0.004
 
+# Wave 1 development preview: only autofill and focus are implemented.
+# [modules]
+# autofill = true
+# focus = false
+# scratchpad = false
+# tabs = false
+
+# [workspaces."work"]
+# layout = "none" # or "autofill"; name takes precedence over index
+
 # An output-specific limit takes precedence over wide/narrow limits.
 # [outputs."DP-1"]
 # max_columns = 4

@@ -11,6 +11,41 @@ SCRIPT = Path(__file__).resolve().parent.parent / 'niri-autotile'
 
 
 class IPCtest(unittest.TestCase):
+    def test_focus_last_uses_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / 'niri.sock')
+            server = socket.socket(socket.AF_UNIX)
+            server.bind(path)
+            server.listen()
+            server.settimeout(5)
+            config = Path(tmp) / 'niri-autotile'
+            config.mkdir()
+            (config / 'config.toml').write_text('[modules]\nfocus = true\n')
+            actions = []
+
+            def serve():
+                conn, _ = server.accept()
+                with conn, conn.makefile('rwb') as stream:
+                    stream.readline()
+                    windows = [{'id': 1, 'is_focused': True},
+                               {'id': 2, 'focus_timestamp': {'secs': 5, 'nanos': 0}},
+                               {'id': 3, 'focus_timestamp': {'secs': 4, 'nanos': 0}}]
+                    stream.write((json.dumps({'Ok': {'Windows': windows}}) + '\n').encode())
+                    stream.flush()
+                    actions.append(json.loads(stream.readline()))
+                    stream.write(b'{"Ok":"Handled"}\n')
+                    stream.flush()
+
+            thread = threading.Thread(target=serve)
+            thread.start()
+            env = dict(os.environ, NIRI_SOCKET=path, XDG_RUNTIME_DIR=tmp, XDG_CONFIG_HOME=tmp)
+            proc = subprocess.run([str(SCRIPT), 'focus-last'], env=env, capture_output=True,
+                                  text=True, timeout=8, check=False)
+            thread.join(5)
+            server.close()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(actions, [{'Action': {'FocusWindow': {'id': 2}}}])
+
     def test_event_produces_resize(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / 'niri.sock')

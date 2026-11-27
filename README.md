@@ -1,5 +1,8 @@
 # niri-autotile
 
+> **v4 development preview:** incomplete; scratchpads, automatic tabs, and
+> persistent manual-resize ownership are not implemented. Use v3 for production.
+
 An optional Hyprland-style auto-fill daemon for [niri](https://github.com/YaLTeR/niri).
 It automatically sizes columns to fill the output while preserving niri's scrolling
 canvas, stacking and floating windows. It uses Python 3.11+ and no dependencies.
@@ -47,6 +50,36 @@ the focused workspace, even when paused; `plan` prints that same plan without
 changing anything. `check-config` validates configuration; `--version` prints
 the version. `systemctl --user reload niri-autotile` reloads configuration;
 invalid reloads leave the old configuration active.
+
+In this preview `retile --all` explicitly retiles all eligible workspaces.
+
+## Layout ownership and focus (v4 preview)
+
+```toml
+[modules]
+autofill = true
+focus = true
+scratchpad = false
+tabs = false
+
+[workspaces."work"]
+layout = "none" # or "autofill"
+```
+
+Name matches take precedence over the workspace index. When `autofill` is
+disabled or the owner is `none`, automatic and explicit retiles do nothing.
+The opt-in focus module offers `focus-last` and `focus-or-spawn <app-id-regex>
+-- <command...>`. Focus-last uses niri's focus timestamps when available and
+falls back to niri's `FocusWindowPrevious` action. Bind e.g.:
+
+```kdl
+Alt+Tab { spawn "niri-autotile" "focus-last"; }
+```
+
+`scratchpad` and `tabs` cannot yet be enabled. The IPC window data in niri 26.4
+does not expose fullscreen/maximized flags; this preview only skips those
+columns if a future IPC happens to provide `is_fullscreen` or `is_maximized`.
+It cannot distinguish manual from daemon resizes reliably yet.
 
 ## Configuration
 

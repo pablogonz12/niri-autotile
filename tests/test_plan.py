@@ -20,6 +20,28 @@ def window(id, column, width, row=1, app_id='foot', floating=False):
 
 
 class PlanTest(unittest.TestCase):
+    def test_module_validation(self):
+        self.assertFalse(autotile.validate_config({})['modules'].get('focus', False))
+        with self.assertRaisesRegex(ValueError, 'not implemented'):
+            autotile.validate_config({'modules': {'scratchpad': True}})
+        with self.assertRaises(ValueError):
+            autotile.validate_config({'workspaces': {'3': {'layout': 'master'}}})
+
+    def test_feature_detected_fullscreen_column(self):
+        a = window(1, 1, 800)
+        a['is_fullscreen'] = True
+        b = window(2, 2, 800)
+        self.assertEqual(autotile.plan([a, b], 2000, CONFIG), [(2, 0.5)])
+
+    def test_workspace_owner_disables_retile(self):
+        class Fake:
+            def query(self, kind):
+                return {'Windows': [dict(window(1, 1, 500), workspace_id=1)],
+                        'Workspaces': [{'id': 1, 'idx': 2, 'name': 'work', 'output': 'DP-1'}]}[kind]
+
+        config = autotile.validate_config({'workspaces': {'work': {'layout': 'none'}}})
+        self.assertTrue(autotile.retile(Fake(), 1, config, ignore_pause=True))
+
     def test_rules_and_output_override(self):
         config = autotile.validate_config({'rules': [
             {'app_id': '^term$', 'alone_width': 0.67, 'min_output_width': 3000},

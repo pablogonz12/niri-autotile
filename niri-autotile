@@ -14,11 +14,12 @@ import threading
 import time
 import tomllib
 
-VERSION = "3.0.0"
+VERSION = "4.0.0-dev"
 DEFAULTS = {
     "wide_output_width": 2400, "max_columns_wide": 3, "max_columns_narrow": 2,
     "skip_app_ids": ["gamescope", "steam_app_", "mpv", "vlc", "org.videolan.VLC"],
     "tolerance": 0.03, "debounce": 0.004, "rules": [], "outputs": {},
+    "modules": {}, "workspaces": {},
 }
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "niri-autotile/config.toml"
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
@@ -78,6 +79,18 @@ def validate_config(user):
         keys(output, ("max_columns",), f"outputs.{name}")
         if "max_columns" in output:
             number(output["max_columns"], f"outputs.{name}.max_columns", 0, integer=True, exclusive=True)
+    keys(cfg["modules"], ("autofill", "focus", "scratchpad", "tabs"), "modules")
+    for key, enabled in cfg["modules"].items():
+        if not isinstance(enabled, bool):
+            raise ValueError(f"modules.{key} must be a boolean")
+        if enabled and key in ("scratchpad", "tabs"):
+            raise ValueError(f"modules.{key} is not implemented")
+    if not isinstance(cfg["workspaces"], dict):
+        raise ValueError("workspaces must be a table")
+    for name, workspace in cfg["workspaces"].items():
+        keys(workspace, ("layout",), f"workspaces.{name}")
+        if workspace.get("layout") not in ("autofill", "none"):
+            raise ValueError(f"workspaces.{name}.layout must be autofill or none")
     return cfg
 
 
@@ -137,7 +150,13 @@ def plan(windows, output_width, config, new_window=None, output_name=None):
         share = 1 / max_columns
     else:
         return []
+    protected_columns = {
+        (w.get("layout") or {}).get("pos_in_scrolling_layout", [None])[0]
+        for w in windows if w.get("is_fullscreen") or w.get("is_maximized")
+        if (w.get("layout") or {}).get("pos_in_scrolling_layout")
+    }
     return [(w["id"], shares.get(w["id"], share)) for w in targets
+            if w["layout"]["pos_in_scrolling_layout"][0] not in protected_columns
             if abs(w["layout"]["tile_size"][0] / output_width - shares.get(w["id"], share)) > config["tolerance"]]
 
 
@@ -145,7 +164,9 @@ class Niri:
     """One persistent request connection to niri's IPC socket."""
 
     def __init__(self):
-        self.path = os.environ['NIRI_SOCKET']
+        self.path = os.environ.get('NIRI_SOCKET')
+        if not self.path:
+            raise ValueError('NIRI_SOCKET is not set; run inside a niri session')
         self.sock = self.file = None
         self.connect()
 
@@ -155,7 +176,10 @@ class Niri:
         if self.sock:
             self.sock.close()
         self.sock = socket.socket(socket.AF_UNIX)
-        self.sock.connect(self.path)
+        try:
+            self.sock.connect(self.path)
+        except OSError as error:
+            raise OSError(f'cannot connect to niri at {self.path}: {error}') from error
         self.file = self.sock.makefile('rw', buffering=1)
 
     def request(self, req):
@@ -195,6 +219,12 @@ def retile(niri, workspace_id, config, new_window=None, dry_run=False, verbose=F
     if any(not w.get('is_floating') and not (w.get('layout') or {}).get('pos_in_scrolling_layout') for w in windows):
         return False
     workspace = next((ws for ws in niri.query('Workspaces') if ws['id'] == workspace_id), None)
+    if workspace is None:
+        return True
+    owners = config['workspaces']
+    owner = owners.get(workspace.get('name'), owners.get(str(workspace.get('idx')), {})).get('layout', 'autofill')
+    if owner == 'none' or not config['modules'].get('autofill', True):
+        return True
     output = niri.query('Outputs').get((workspace or {}).get('output') or '')
     if not output or not output.get('logical'):
         return True
@@ -235,6 +265,7 @@ def daemon(verbose=False, dry_run=False):
     known = {}                             # window id -> (workspace_id, is_floating)
     rows = {}                              # window id -> row inside its column (consume/expel detection)
     pending = {}                           # workspace_id -> [new_window, due_time, tries]
+    workspace_outputs = None
     while True:
         timeout = None
         if pending:
@@ -281,6 +312,14 @@ def daemon(verbose=False, dry_run=False):
                 before = known.pop(event['WindowClosed']['id'], None)
                 if before is not None:
                     schedule(pending, before[0], config)
+            elif 'WorkspacesChanged' in event:
+                current = {workspace['id']: workspace.get('output')
+                           for workspace in event['WorkspacesChanged']['workspaces']}
+                if workspace_outputs is not None:
+                    for ws, output in current.items():
+                        if ws in workspace_outputs and workspace_outputs[ws] != output:
+                            schedule(pending, ws, config)
+                workspace_outputs = current
         now = time.monotonic()
         for workspace_id in [k for k, v in pending.items() if v[1] <= now]:
             new_window, _, tries = pending.pop(workspace_id)
@@ -313,16 +352,58 @@ def focused(niri):
     return ws['id']
 
 
+def focus_last(niri):
+    windows = niri.query('Windows')
+    focused_id = next((w['id'] for w in windows if w.get('is_focused')), None)
+    candidates = [w for w in windows if w['id'] != focused_id and w.get('focus_timestamp')]
+    if candidates:
+        def timestamp(w):
+            value = w['focus_timestamp']
+            return value.get('secs', 0), value.get('nanos', 0)
+        target = max(candidates, key=timestamp)['id']
+        niri.request({'Action': {'FocusWindow': {'id': target}}})
+    else:
+        niri.request({'Action': 'FocusWindowPrevious'})
+
+
+def focus_or_spawn(niri, pattern, command):
+    try:
+        regex = re.compile(pattern)
+    except re.error as error:
+        raise ValueError(f'invalid app_id regex: {error}') from error
+    if not command:
+        raise ValueError('focus-or-spawn requires a command after --')
+    matches = [w for w in niri.query('Windows') if regex.search(w.get('app_id') or '')]
+    if matches:
+        def timestamp(w):
+            value = w.get('focus_timestamp') or {}
+            return (bool(w.get('is_focused')), value.get('secs', 0), value.get('nanos', 0))
+        niri.request({'Action': {'FocusWindow': {'id': max(matches, key=timestamp)['id']}}})
+    else:
+        subprocess.Popen(command, start_new_session=True, close_fds=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Auto-fill niri columns")
     parser.add_argument('--version', action='version', version=VERSION)
     parser.add_argument('--verbose', action='store_true')
     parser.add_argument('--dry-run', action='store_true')
     sub = parser.add_subparsers(dest='command')
-    toggle_parser = sub.add_parser('toggle')
-    toggle_parser.add_argument('--workspace', action='store_true')
-    for name in ('pause', 'resume', 'status', 'retile', 'plan', 'check-config'):
-        sub.add_parser(name)
+    toggle_parser = sub.add_parser('toggle', help='toggle automatic tiling pause',
+                                   description='Toggle automatic tiling pause.')
+    toggle_parser.add_argument('--workspace', action='store_true', help='pause only the focused workspace')
+    descriptions = {'pause': 'Pause automatic tiling globally', 'resume': 'Resume automatic tiling',
+                    'status': 'Show service and pause status', 'retile': 'Resize columns immediately',
+                    'plan': 'Show the focused workspace plan without making changes',
+                    'check-config': 'Validate configuration', 'focus-last': 'Focus the previous window'}
+    for name, description in descriptions.items():
+        child = sub.add_parser(name, help=description, description=description)
+        if name == 'retile':
+            child.add_argument('--all', action='store_true', help='retile every workspace')
+    child = sub.add_parser('focus-or-spawn', help='focus an app or start a command',
+                           description='Focus an app matching the regex or run the command after --.')
+    child.add_argument('app_id_regex')
+    child.add_argument('spawn_command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
         if args.command == 'check-config':
@@ -348,10 +429,24 @@ def main():
             return 0 if result.returncode == 0 else 1
         elif args.command in ('plan', 'retile'):
             niri = Niri()
-            done = retile(niri, focused(niri), load_config(), dry_run=args.command == 'plan',
-                          verbose=args.command == 'retile', ignore_pause=True)
-            if not done:
-                raise ValueError('workspace layout not ready; try again')
+            ids = [ws['id'] for ws in niri.query('Workspaces')] if getattr(args, 'all', False) else [focused(niri)]
+            config = load_config()
+            for workspace_id in ids:
+                done = retile(niri, workspace_id, config, dry_run=args.command == 'plan',
+                              verbose=args.command == 'retile', ignore_pause=True)
+                if not done:
+                    raise ValueError(f'workspace {workspace_id} layout not ready; try again')
+        elif args.command in ('focus-last', 'focus-or-spawn'):
+            if not load_config()['modules'].get('focus', False):
+                raise ValueError('focus module is disabled; set modules.focus = true')
+            niri = Niri()
+            if args.command == 'focus-last':
+                focus_last(niri)
+            else:
+                command = args.spawn_command
+                if command and command[0] == '--':
+                    command = command[1:]
+                focus_or_spawn(niri, args.app_id_regex, command)
         else:
             return daemon(args.verbose, args.dry_run)
         return 0
