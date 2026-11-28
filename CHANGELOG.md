@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v4.3
 - Games launched from Steam are left alone whatever their app id (native Linux
   games, Proton and Wine `.exe` windows), detected from Steam's `SteamGameId`
   in the game's environment. X11 windows are resolved to their real pid through

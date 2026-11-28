@@ -12,7 +12,7 @@ import sys
 import time
 import tomllib
 
-VERSION = "4.2.0"
+VERSION = "4.3.0"
 DEFAULTS = {
     "wide_output_width": 2400, "max_columns_wide": 3, "max_columns_narrow": 2,
     "skip_app_ids": ["gamescope", "steam_app_", "mpv", "vlc", "org.videolan.VLC"],
