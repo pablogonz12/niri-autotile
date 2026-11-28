@@ -14,6 +14,8 @@ debounce = 0.004
 manual_resize = "keep-until-change"
 # After autofill changes widths, scroll the view back so whole columns fill the screen.
 align_view = true
+# Leave workspaces alone while a game launched from Steam is on them (any app id).
+skip_steam_games = true
 
 # Modules. Automatic tabs are planned, not implemented yet.
 # [modules]

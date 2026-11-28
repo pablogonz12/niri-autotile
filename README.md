@@ -52,8 +52,11 @@ columns before scrolling. It respects how niri works:
   column you resized yourself is never touched again until it closes, and the
   other columns share what's left.
 - **Stacked windows count as one column. Floating windows are ignored.**
-- **Games and video players are left alone.** A workspace with `gamescope`,
-  `steam_app_*`, mpv or VLC is never touched.
+- **Games and video players are left alone.** A workspace with a game launched
+  from Steam (native, Proton or Wine), `gamescope`, mpv or VLC is never
+  touched. Steam games are recognised by the `SteamGameId` Steam sets in their
+  environment, whatever their app id is. For X11 windows the daemon asks the X
+  server (xwayland-satellite) for the window's pid; no extra tools are needed.
 - **The view stays put on whole columns.** niri scrolls to show a new window
   at its default width. Once autofill shrinks it, the strip could hang off one
   edge with empty space at the other. niri-autotile then scrolls back so whole
@@ -191,6 +194,7 @@ or wrong types are errors, so a typo never silently does nothing.
 | `debounce` | `0.004` | Seconds to coalesce a burst of events |
 | `manual_resize` | `keep-until-change` | or `never-touch` (see Autofill) |
 | `align_view` | `true` | Scroll back to whole columns after autofill changes widths |
+| `skip_steam_games` | `true` | Leave workspaces with a Steam-launched game alone |
 | `modules` | autofill on | `autofill`, `scratchpad`, `focus` |
 | `scratchpad_workspace` | `"scratchpad"` | Holding workspace for hidden scratchpads (put it before any table) |
 | `[scratchpads.NAME]` | none | `app_id`/`title`, `command`, `width`, `height` |

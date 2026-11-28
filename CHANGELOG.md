@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+- Games launched from Steam are left alone whatever their app id (native Linux
+  games, Proton and Wine `.exe` windows), detected from Steam's `SteamGameId`
+  in the game's environment. X11 windows are resolved to their real pid through
+  a small built-in X11 query, since xwayland-satellite owns them in niri's IPC.
+  `skip_steam_games = false` turns it off.
+- View alignment never touches a skipped workspace.
+
 ## v4.2
 - Keybind commands start about 3× faster (≈55 ms → ≈15 ms): no argparse on the
   common command lines, lazy imports, and `make install` now installs a

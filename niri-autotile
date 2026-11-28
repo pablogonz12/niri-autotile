@@ -19,7 +19,7 @@ DEFAULTS = {
     "tolerance": 0.03, "debounce": 0.004, "rules": [], "outputs": {},
     "modules": {}, "workspaces": {}, "scratchpads": {},
     "scratchpad_workspace": "scratchpad", "manual_resize": "keep-until-change",
-    "align_view": True,
+    "align_view": True, "skip_steam_games": True,
 }
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "niri-autotile/config.toml"
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
@@ -85,8 +85,9 @@ def validate_config(user):
             raise ValueError(f"modules.{key} must be a boolean")
         if enabled and key == "tabs":
             raise ValueError(f"modules.{key} is not implemented")
-    if not isinstance(cfg["align_view"], bool):
-        raise ValueError("align_view must be a boolean")
+    for key in ("align_view", "skip_steam_games"):
+        if not isinstance(cfg[key], bool):
+            raise ValueError(f"{key} must be a boolean")
     if cfg["manual_resize"] not in ("keep-until-change", "never-touch"):
         raise ValueError("manual_resize must be keep-until-change or never-touch")
     if not isinstance(cfg["scratchpad_workspace"], str) or not cfg["scratchpad_workspace"]:
@@ -216,10 +217,149 @@ def view_fix(windows, output_width, max_columns, overflow=True):
     return ("focus", columns[target])
 
 
+def workspace_skipped(windows, config):
+    """A game, video player or skip rule anywhere on the workspace leaves it alone."""
+    return any((w.get("app_id") or "").startswith(tuple(config["skip_app_ids"]))
+               or w.get("steam_game") or action(w, config, "skip") for w in windows)
+
+
+# --- Steam game detection -------------------------------------------------
+# Steam puts SteamGameId/SteamAppId into the environment of every game it
+# launches (native or Proton); the client itself doesn't have them. Wayland
+# windows carry their pid in niri's IPC. X11 windows all report
+# xwayland-satellite's pid, so for those we ask the X server for the window's
+# _NET_WM_PID, matching on WM_CLASS (niri's app_id).
+
+def steam_game_pid(pid):
+    try:
+        with open(f'/proc/{pid}/environ', 'rb') as f:
+            env = f.read().split(b'\0')
+    except OSError:
+        return False
+    return any(e.split(b'=', 1)[0] in (b'SteamGameId', b'SteamAppId') and e.split(b'=', 1)[1] not in (b'', b'0')
+               for e in env if b'=' in e)
+
+
+def xwayland_display(pid):
+    """The X display number if pid is xwayland-satellite, else None."""
+    try:
+        with open(f'/proc/{pid}/comm') as f:
+            if not f.read().startswith('xwayland-satel'):
+                return None
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            args = f.read().split(b'\0')
+    except OSError:
+        return None
+    return next((int(a[1:]) for a in args if a[:1] == b':' and a[1:].isdigit()), None)
+
+
+def x11_window_pids(display):
+    """{wm_class_name: {pid, ...}} for every X11 client window on the display."""
+    pad = lambda b: b + b'\0' * (-len(b) % 4)  # noqa: E731
+    name = cookie = b''
+    try:
+        with open(os.environ.get('XAUTHORITY') or os.path.expanduser('~/.Xauthority'), 'rb') as f:
+            data = f.read()
+        i = 0
+        while i + 2 <= len(data):
+            fields = []
+            i += 2
+            for _ in range(4):
+                n = int.from_bytes(data[i:i + 2], 'big')
+                fields.append(data[i + 2:i + 2 + n])
+                i += 2 + n
+            if fields[1] in (str(display).encode(), b'') and fields[2] == b'MIT-MAGIC-COOKIE-1':
+                name, cookie = fields[2], fields[3]
+                break
+    except OSError:
+        pass
+    import struct
+    sock = socket.socket(socket.AF_UNIX)
+    sock.settimeout(0.5)
+    try:
+        sock.connect(f'/tmp/.X11-unix/X{display}')
+        sock.sendall(struct.pack('<BxHHHHxx', ord('l'), 11, 0, len(name), len(cookie)) + pad(name) + pad(cookie))
+
+        def recv(n):
+            buf = b''
+            while len(buf) < n:
+                chunk = sock.recv(n - len(buf))
+                if not chunk:
+                    raise OSError('X server closed the connection')
+                buf += chunk
+            return buf
+
+        head = recv(8)
+        if head[0] != 1:
+            raise OSError('X server refused the connection')
+        setup = recv(int.from_bytes(head[6:8], 'little') * 4)
+        vendor = int.from_bytes(setup[16:18], 'little')
+        root = int.from_bytes(setup[32 + vendor + (-vendor % 4) + 8 * setup[21]:][:4], 'little')
+
+        def reply():
+            while True:
+                r = recv(32)
+                if r[0] == 0:
+                    raise OSError(f'X error {r[1]}')
+                if r[0] == 1:
+                    return r + recv(int.from_bytes(r[4:8], 'little') * 4)
+
+        atom = b'_NET_WM_PID'
+        sock.sendall(struct.pack('<BBHHxx', 16, 1, 2 + (len(atom) + 3) // 4, len(atom)) + pad(atom))
+        pid_atom = int.from_bytes(reply()[8:12], 'little')
+
+        def prop(window, prop_atom):
+            sock.sendall(struct.pack('<BBHIIIII', 20, 0, 6, window, prop_atom, 0, 0, 256))
+            r = reply()
+            return r[32:32 + int.from_bytes(r[16:20], 'little') * (r[1] // 8)]
+
+        def children(window):
+            sock.sendall(struct.pack('<BxHI', 15, 2, window))
+            r = reply()
+            n = int.from_bytes(r[16:18], 'little')
+            return list(struct.unpack(f'<{n}I', r[32:32 + 4 * n]))
+
+        found = {}
+        stack = children(root)
+        while stack:
+            window = stack.pop()
+            wm_class = prop(window, 67)    # WM_CLASS: "instance\0class\0"
+            if not wm_class:
+                stack.extend(children(window))
+                continue
+            pid = prop(window, pid_atom)
+            if len(pid) >= 4:
+                for part in wm_class.split(b'\0')[:2]:
+                    found.setdefault(part.decode(errors='replace'), set()).add(int.from_bytes(pid[:4], 'little'))
+        return found
+    finally:
+        sock.close()
+
+
+def mark_steam_games(windows, cache):
+    """Set w['steam_game'] on each window. cache maps (window id, app_id) -> bool across calls,
+    so a window is looked up once, and again if its app_id changes."""
+    x11 = None
+    for w in windows:
+        key = (w['id'], w.get('app_id'))
+        if key not in cache:
+            pid = w.get('pid')
+            game = bool(pid) and steam_game_pid(pid)
+            display = xwayland_display(pid) if pid and not game else None
+            if display is not None:
+                try:
+                    if x11 is None:
+                        x11 = x11_window_pids(display)
+                    game = any(steam_game_pid(p) for p in x11.get(w.get('app_id') or '', ()))
+                except (OSError, ValueError, IndexError):
+                    game = False
+            cache[key] = game
+        w['steam_game'] = cache[key]
+
+
 def plan(windows, output_width, config, new_window=None, output_name=None, user_sized=None):
     """Return (window id, proportion) pairs for a single workspace."""
-    if any((w.get("app_id") or "").startswith(tuple(config["skip_app_ids"]))
-           or action(w, config, "skip") for w in windows):
+    if workspace_skipped(windows, config):
         return []
     max_columns = max_columns_for(config, output_width, output_name)
     columns = {}
@@ -327,7 +467,7 @@ def workspace_pause(workspace_id):
 
 
 def retile(niri, workspace_id, config, new_window=None, dry_run=False, verbose=False, ignore_pause=False,
-           user_sized=None, record_resize=None):
+           user_sized=None, record_resize=None, games=None):
     """Returns True when done, False when niri has not placed every window yet (caller retries)."""
     if not ignore_pause and (PAUSE.exists() or workspace_pause(workspace_id).exists()):
         return True
@@ -344,6 +484,8 @@ def retile(niri, workspace_id, config, new_window=None, dry_run=False, verbose=F
     output = niri.query('Outputs').get((workspace or {}).get('output') or '')
     if not output or not output.get('logical'):
         return True
+    if config['skip_steam_games']:
+        mark_steam_games(windows, {} if games is None else games)
     resizes = plan(windows, output['logical']['width'], config, new_window, workspace['output'], user_sized)
     if dry_run and not resizes:
         print(f'workspace {workspace_id}: no changes', flush=True)
@@ -396,6 +538,7 @@ def daemon(verbose=False, dry_run=False):
     widths = {}
     sent = {}                              # (workspace_id, column index) -> (target px, monotonic time)
     user_sized = set()
+    games = {}                             # (window id, app_id) -> launched by Steam
     aligning = {}                          # workspace_id -> [due_time, deadline, steps, overflow]
 
     def want_align(workspace_id, delay=0.03, overflow=True):
@@ -482,6 +625,8 @@ def daemon(verbose=False, dry_run=False):
                 wid = event['WindowClosed']['id']
                 before = known.pop(wid, None)
                 user_sized.discard(wid)
+                for key in [k for k in games if k[0] == wid]:
+                    del games[key]
                 rows.pop(wid, None)
                 widths.pop(wid, None)
                 if before is not None:
@@ -503,7 +648,8 @@ def daemon(verbose=False, dry_run=False):
             try:
                 done = retile(niri, workspace_id, config, new_window, dry_run, verbose,
                               user_sized=user_sized if config['manual_resize'] == 'never-touch' else None,
-                              record_resize=lambda column, width: sent.update({column: (width, time.monotonic())}))
+                              record_resize=lambda column, width: sent.update({column: (width, time.monotonic())}),
+                              games=games)
             except OSError as error:
                 print('niri-autotile: %s' % error, file=sys.stderr, flush=True)
                 return 1
@@ -521,7 +667,7 @@ def daemon(verbose=False, dry_run=False):
                 aligning[workspace_id] = [now + 0.01, deadline, steps, overflow]
                 continue
             try:
-                finished = align_view(niri, workspace_id, config, sent, verbose, overflow)
+                finished = align_view(niri, workspace_id, config, sent, verbose, overflow, games)
             except OSError as error:
                 print('niri-autotile: %s' % error, file=sys.stderr, flush=True)
                 return 1
@@ -533,7 +679,7 @@ def daemon(verbose=False, dry_run=False):
                 aligning[workspace_id] = [now + 0.025, deadline, steps, overflow]
 
 
-def align_view(niri, workspace_id, config, sent, verbose=False, overflow=True):
+def align_view(niri, workspace_id, config, sent, verbose=False, overflow=True, games=None):
     """One alignment step for a workspace. Returns True when finished, False to check again later."""
     workspace = next((ws for ws in niri.query('Workspaces') if ws['id'] == workspace_id), None)
     if not workspace or not workspace.get('is_focused'):
@@ -543,6 +689,10 @@ def align_view(niri, workspace_id, config, sent, verbose=False, overflow=True):
         return True
     width = output['logical']['width']
     windows = [w for w in niri.query('Windows') if w['workspace_id'] == workspace_id]
+    if config['skip_steam_games']:
+        mark_steam_games(windows, {} if games is None else games)
+    if workspace_skipped(windows, config):
+        return True
     now = time.monotonic()
     for w in top_tiles(windows):           # wait until clients have taken their new widths
         recent = sent.get((workspace_id, w['layout']['pos_in_scrolling_layout'][0]))
